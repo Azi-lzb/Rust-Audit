@@ -6,14 +6,14 @@
     <dest>/python3xx.dll 等
     <dest>/Lib/...             ← 标准库（含 site-packages）
     <dest>/DLLs/...
-    <dest>/site-packages/openpyxl、et_xmlfile（确保可导入）
+    <dest>/Lib/site-packages/openpyxl、et_xmlfile（确保可导入）
 
 用法（用系统 Python 运行，系统 Python 必须已装 openpyxl）：
     python bundle_openpyxl_runtime.py --dest <目录>
 
-排除项：tcl/tk（GUI）、include、Tools、__pycache__、test —— 减小体积；
-openpyxl 及其依赖不依赖这些目录。复制完成后用 <dest>/python.exe -I 验证
-`import openpyxl` 成功，失败即非零退出。
+排除 Python 帮助文档（Doc）、pip 启动器、ensurepip、pywin32 安装和测试脚本，
+以及原有的 GUI/开发文件。
+复制完成后用 <dest>/python.exe -I 验证 openpyxl 和 et_xmlfile 可以导入。
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 IGNORE_TOP_LEVEL = {
+    "Doc",
     "tcl",
     "tk",
     "Tools",
@@ -60,9 +61,14 @@ def main() -> int:
             continue
         target = dest / entry.name
         if entry.is_dir():
+            ignore_patterns = ["site-packages", "__pycache__"]
+            if entry.name == "Scripts":
+                ignore_patterns.extend(("pip*.exe", "pywin32_*"))
+            elif entry.name == "Lib":
+                ignore_patterns.append("ensurepip")
             shutil.copytree(
                 entry, target, dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("site-packages", "__pycache__"),
+                ignore=shutil.ignore_patterns(*ignore_patterns),
             )
         else:
             shutil.copy2(entry, target)
@@ -91,19 +97,19 @@ def main() -> int:
     for pyc in dest.rglob("*.pyc"):
         pyc.unlink(missing_ok=True)
 
-    # 5) 验证：-I 模式导入 openpyxl
+    # 5) 验证：-I 模式导入内置的 Excel 编辑依赖
     interpreter = dest / "python.exe"
     if not interpreter.is_file():
         print(f"错误：复制后缺少 {interpreter}", file=sys.stderr)
         return 3
     probe = subprocess.run(
-        [str(interpreter), "-I", "-c", "import openpyxl; print(openpyxl.__version__)"],
+        [str(interpreter), "-I", "-c", "import openpyxl, et_xmlfile; print(openpyxl.__version__)"],
         capture_output=True,
         text=True,
         timeout=120,
     )
     if probe.returncode != 0:
-        print(f"错误：隔离运行时无法导入 openpyxl：{probe.stderr[-400:]}", file=sys.stderr)
+        print(f"错误：隔离运行时无法导入 openpyxl 或 et_xmlfile：{probe.stderr[-400:]}", file=sys.stderr)
         return 4
     version = probe.stdout.strip()
     total_files = sum(1 for _ in dest.rglob("*") if _.is_file())

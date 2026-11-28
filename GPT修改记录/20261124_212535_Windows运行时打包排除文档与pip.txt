@@ -1,0 +1,12 @@
+时间 2026-11-24 21:25。执行者 Codex。仓库 E:/VibeCode/Rust-Audit，main，修改前后 HEAD a82da16。
+当前会话工作目录为 E 盘项目，规则记录的 C 盘原项目路径在当前环境不可用。保留已有 AGENTS.md、规则文件及历史记录归档等未提交改动。
+修改 bundle_openpyxl_runtime.py。Windows 暂存运行时时排除 Python Doc、Lib/ensurepip 和 Scripts/pip*.exe。仍安装到相同的发布布局，保留 Python、标准库、openpyxl、et_xmlfile 和独立 worker。暂存后的导入检查覆盖两个依赖。未修改配置、VBA、Rust 业务或 Linux 打包。
+静态核对现有 Windows ZIP 中的匹配项与保留项。排除项合计压缩体积 11671972 字节，预计全量包约 30.74 MiB。git diff --check 已通过。
+未执行 Rust 编译、测试套件或正式打包。尚未实测新包体积或运行时读写。已有 ZIP 保留。未暂存、提交或推送。
+组件版本不升级。无源码或原始文件删除。回滚只需撤销本次脚本及记录的改动。
+
+2026-11-28 补充验证
+从正式 Rust-Audit 仓库的 dist 复用现有 AuditTools.exe，以旧包内的 Python 3.12.10 作为运行时来源，使用当前脚本重新生成 Windows x64 全量 ZIP。未重新编译 Rust。
+新包 AuditTools-windows-x64-full-20261128-102709.zip，31,581,474 字节（30.1 MiB），SHA-256 3AB70423FBAD7BB94AD5F0FB0E270388478EBDC087DC4C0E1068D5F34ECC5102。
+解包检查确认未带 Doc、Lib/ensurepip、Scripts/pip*.exe 和 Scripts/pywin32_*。包内 64 位 Python 以 -I 模式导入 openpyxl 3.1.5 和 et_xmlfile 成功。
+从新包执行 S1-F01 单文件合成样本，显式走 openpyxl Worker，Rust 校验后由 BetterOffice 重算，发布审核副本和汇总结果。独立核对公式、重算值、保留单元格及预期的 1 条异常，源文件和模板的 SHA-256 均未变化。
