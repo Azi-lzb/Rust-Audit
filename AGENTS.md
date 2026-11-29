@@ -12,7 +12,9 @@
 
 - Do not run commands that compile, build, execute or install Rust code unless the current user request explicitly authorizes that class of operation. This includes cargo build/check/test/run/clippy/bench/install, rustc, and indirect scripts. Implementation or review is not authorization. Static inspection, Git diff and cargo fmt --check are allowed.
 - Do not run a test suite, packaging or a broad comparison without the applicable user authorization. Never run cargo clean or remove target caches without an explicit cache-maintenance request.
-- run.bat and its run-audit-dev.bat alias only launch the existing %~dp0dist\open-data-audit.exe and fail clearly if absent; they never invoke Cargo. build-release.bat and its compatibility alias are explicit build entries, use CARGO_TARGET_DIR=F:\RustBuild\audit and copy successful outputs into this project's dist. package.bat packages existing dist outputs without building. All BAT files resolve the project root through %~dp0, never old Main or a Codex worktree.
+- run.bat and its run-audit-dev.bat alias only launch the existing %~dp0dist\open-data-audit.exe and fail clearly if absent; they never invoke Cargo. build-release.bat and its compatibility alias are explicit build entries, use CARGO_TARGET_DIR=D:\RustBuild\audit and copy successful outputs into this project's dist. package.bat packages existing dist outputs without building. All BAT files resolve the project root through %~dp0, never old Main or a Codex worktree.
+
+- Rust-Audit 的 Cargo 构建产物（含中间文件和增量缓存）只写入 `D:\RustBuild\audit`。E 盘和 F 盘均禁止用作 Rust-Audit 的编译输出目录。
 
 ## Feature workflow and correctness
 

@@ -2,7 +2,7 @@
 setlocal
 
 set "PROJECT_ROOT=%~dp0"
-set "CARGO_TARGET_DIR=F:\RustBuild\audit"
+set "CARGO_TARGET_DIR=D:\RustBuild\audit"
 set "AUDIT_BUILD_EDITION=%~1"
 if "%AUDIT_BUILD_EDITION%"=="" set "AUDIT_BUILD_EDITION=full"
 set "AUDIT_FEATURE_ARGS="
