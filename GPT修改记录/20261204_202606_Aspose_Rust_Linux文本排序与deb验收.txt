@@ -1,0 +1,9 @@
+时间 2026-12-04 20:26。执行者 Codex。Rust-Audit main 基于 c71b0a6，保留工作区原有未提交改动。本次未提交。
+
+将 Windows 的公式文本比较区域改为与简体中文 Excel COM 样本一致的 zh-CN。Linux 端按同一配置生成并嵌入排序数据，先做 NFC 规范化，区分音调、宽度和标点权重，忽略大小写。生成器用 Windows NLS 验证 18,014 个组合排序键。Linux 运行时使用静态数据和 Rust 规范化库，对未纳入验证范围的字符返回错误供计算路由回退。
+
+改动位于 Cargo.lock、crates/aspose-rea-xlsx 的 Cargo.toml、README.md、independent_calc 模块、排序数据生成器和 Excel COM 测试数据，以及 DEVELOPMENT_GOAL.md 和本记录。组件版本维持 AuditTools 26.3.0.0。无需迁移配置或 VBA，无删除文件。回滚时只撤销上述文本排序改动。
+
+Windows 的 Aspose Rust 库单测 138 项通过，含 60 对 Excel COM 对照。Linux 执行 cargo test --workspace --lib --release --offline --locked 及 cargo test --release --offline --locked -p aspose-rea-xlsx --test range_import；601 项库单测、21 项范围导入回归通过，另有 10 项忽略。Linux 对齐 50 对受支持的 COM 样本，另外 10 对按预期拒绝。两份单位贷款的默认和显式修改路线均使用 Aspose Rust 重算，缓存、批注和异常明细与 COM 一致，六份原始输入的 SHA-256 不变。
+
+使用 package-linux-deb.sh 标准入口生成 dist-linux/AuditTools_26.3.0.0_20261204-202606_amd64.deb，包 SHA-256 为 eeb6ffcd1895c98ca8a80571ee55eb2411ee07e39cd3b2f618eef44d68558872。在 Debian 12 容器使用 dpkg -i 安装，检查启动命令、配置播种、openpyxl 3.1.5 和实际 S1-F01 流程。另在 glibc 2.28 容器解包，确认二进制与构建产物一致，程序和内置运行时均可启动。证据位于 D:\RustBuild\audit\verification\linux-collation-20261204。

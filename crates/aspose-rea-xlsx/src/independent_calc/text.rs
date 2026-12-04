@@ -256,11 +256,20 @@ pub(super) fn compare_units(left: &[u16], right: &[u16]) -> Result<Ordering> {
             parameter: isize,
         ) -> i32;
     }
-    const INVARIANT: [u16; 1] = [0];
+    // Match the qualified Simplified Chinese Excel reference on all platforms.
+    const LOCALE: [u16; 6] = [
+        b'z' as u16,
+        b'h' as u16,
+        b'-' as u16,
+        b'C' as u16,
+        b'N' as u16,
+        0,
+    ];
+    const EMPTY: [u16; 1] = [0];
     const IGNORE_CASE: u32 = 0x0000_0001;
     fn counted(text: &[u16]) -> Result<(*const u16, i32)> {
         if text.is_empty() {
-            return Ok((INVARIANT.as_ptr(), -1));
+            return Ok((EMPTY.as_ptr(), -1));
         }
         Ok((text.as_ptr(), i32::try_from(text.len())?))
     }
@@ -269,7 +278,7 @@ pub(super) fn compare_units(left: &[u16], right: &[u16]) -> Result<Ordering> {
     // The slices remain live through this call. Empty input uses a null-terminated buffer.
     let outcome = unsafe {
         CompareStringEx(
-            INVARIANT.as_ptr(),
+            LOCALE.as_ptr(),
             IGNORE_CASE,
             left,
             left_len,
@@ -289,8 +298,8 @@ pub(super) fn compare_units(left: &[u16], right: &[u16]) -> Result<Ordering> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn compare_units(_left: &[u16], _right: &[u16]) -> Result<Ordering> {
-    anyhow::bail!("text collation is currently qualified only on Windows")
+pub(super) fn compare_units(left: &[u16], right: &[u16]) -> Result<Ordering> {
+    super::zh_cn_collation::compare(left, right)
 }
 
 pub(super) fn utf16_cache_markup(prefix: &str, units: &[u16]) -> String {
@@ -334,6 +343,34 @@ pub(super) fn utf16_cache_markup(prefix: &str, units: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zh_cn_text_comparison_matches_excel_com() {
+        let cases = include_str!("../../fixtures/zh_cn_excel_com.tsv");
+        for line in cases.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [coverage, left, right, expected] = fields.as_slice() else {
+                panic!("invalid Excel comparison fixture: {line:?}");
+            };
+            let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+            let actual = super::compare_units(&utf16(left), &utf16(right));
+            if !cfg!(windows) && *coverage == "unsupported" {
+                assert!(
+                    actual
+                        .unwrap_err()
+                        .to_string()
+                        .contains("no qualified weight"),
+                    "{left:?} versus {right:?}"
+                );
+            } else {
+                assert_eq!(
+                    actual.unwrap(),
+                    expected.parse::<i8>().unwrap().cmp(&0),
+                    "{left:?} versus {right:?}"
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

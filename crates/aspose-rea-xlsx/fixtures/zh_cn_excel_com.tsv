@@ -1,0 +1,61 @@
+# Excel COM formula comparison, Windows zh-CN. Each row: portable, left, right, order.
+supported	Apple	apple	0
+supported	ABC	abd	-1
+supported	A	ａ	-1
+supported	12	１２	-1
+supported	01	1	-1
+supported	10	2	-1
+supported	é	e	1
+supported	É	é	0
+supported	é	é	0
+supported	ä	z	-1
+supported	Å	A	1
+supported	æ	ae	0
+supported	œ	oe	0
+supported	ß	ss	0
+supported	İ	i	1
+supported	ı	i	1
+supported	Σ	ς	0
+supported	µ	μ	-1
+supported	co-op	coop	1
+supported	co-op	co op	1
+supported	co-op	co.ep	1
+supported	O'Brien	OBrien	1
+supported	O’Brien	O'Brien	-1
+supported	 A	A	-1
+supported	A 	A	1
+supported	A		1
+supported	 		1
+supported	_a	-a	-1
+supported	.a	!a	1
+supported	a_b	a-b	-1
+supported	a.b	a b	1
+supported	[A]	A	-1
+supported	A_B	A B	1
+supported	中国	中华	-1
+supported	阿	八	-1
+supported	阿	中	-1
+supported	工商业贷款	个人贷款	1
+supported	存量	贷款	-1
+supported	贷款2	贷款10	1
+supported	贷款A	贷款a	0
+supported	人民币余额	人民币余額	-1
+unsupported	中	𠀀	1
+unsupported	中	し	1
+unsupported	カ	か	-1
+unsupported	カ	ｶ	1
+unsupported	カ	ガ	-1
+supported	、	，	1
+supported	Ⅰ	I	-1
+supported	①	1	1
+supported	Ж	ж	0
+supported	ñ	n	1
+unsupported	😀	😁	-1
+unsupported	A	😀	-1
+unsupported	😀	中	-1
+unsupported	ا	أ	-1
+unsupported	ש	שׁ	-1
+supported	A/1	A:1	-1
+supported	A　B	A B	1
+supported	A	A​	-1
+supported	A	A­	0

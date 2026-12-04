@@ -33,6 +33,8 @@ mod structured;
 mod subtotal;
 mod syntax;
 mod text;
+#[cfg(not(windows))]
+mod zh_cn_collation;
 mod writeback;
 pub use cache_invalidation::CacheInvalidation;
 use read_history::{ReadCheckpoint, ReadEffect, ReadHistory, ReadKind, ReadPrefix};
