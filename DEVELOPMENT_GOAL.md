@@ -1,5 +1,17 @@
 # Rust-Audit 独立开发目标与状态
 
+**2026-12-04 S1-F01 自动修改路由。** 自动模式依次尝试 OOXML、Aspose Rust、可用的 openpyxl 和 Umya。报送文件、模板或实际导入的依赖工作簿含 Excel 外链时，编辑计划阶段统一拒绝，并提示调整相应文件。此规则也适用于显式选择 Aspose Rust。轮到 Aspose Rust 时按其编辑能力准备工作表原位替换计划，并用同一计划校验候选。能力不匹配或写前拒绝才回退，写出失败和校验失败继续停止。Windows Release 编译成功，Aspose Rust 单测 137 项、范围导入 21 项、Excel 编辑器 82 项和 S1 定向回归 111 项通过，另有 8 项标记忽略。78 项传统标量公式与 Excel COM 对拍通过。两份真实单位贷款分别用默认和显式 Aspose Rust 修改完成审核，均与 COM 的 9 条异常明细一致。Linux Release 的 glibc 符号上限为 2.28。同批 Linux 样本的文本排序触发 BetterOffice 回退，9 条异常定位与 COM 一致，2 条「对比值」有差异。
+
+**2026-12-04 S1-F01 单位贷款端到端复验。** Aspose Rust 支持工作表 VML 备注形状自行声明标准类型的写法，允许省略共享形状定义。普通范围导入读取源批注正文、作者和单元格位置，目标批注无变化时保留原有 VML。实际写入或删除仍校验归属、坐标、形状和关系。Aspose Rust 按 Excel 实测行为处理公式最外层加减产生的近零残差。两份真实单位贷款均完成 Aspose Rust 编辑、自动重算和候选发布，P62 精确为零，R62 为空。两份副本 2,144 个公式缓存（含 434 个 INDIRECT）按比对容差与 Excel COM 一致，9 条审核异常的 13 列明细及 118 条批注的作者、正文和坐标一致。默认 OOXML 编辑与自动重算也输出相同的 9 条异常。Windows Release 编译成功，crate 单测 137 项、范围导入 21 项、Audit 定向回归 7 项以及 78 项传统公式对拍通过。六份原始输入 SHA-256 未变。本轮验证限 Windows 单位贷款和定向合成样本。
+
+**2026-12-04 Aspose Rust。** S1-F01 自动重算优先尝试 Aspose Rust，再尝试 BetterOffice，最后按设置回退到平台引擎。Aspose Rust 修改仍需显式选择。共享公式及外链导入回归在 Windows 和 Linux 容器各通过 17 项，Windows Audit 定向回归通过 7 项。去外链的债券工作簿保留计算链时，Aspose Rust 和 OOXML 编辑均被关系校验拒绝。仅移除计算链的诊断副本通过两种编辑路径，使用 Excel COM 重算时 1,210 个公式缓存一致，均无异常。Aspose Rust 重算在「存量债券发行」AE88 多出 1 条 `#VALUE!`。两份单位贷款均在 N5 的 `INDIRECT` 被 Aspose Rust 导入拒绝，改走 OOXML 编辑后 Aspose Rust 重算也拒绝同一公式。OOXML 编辑配合 Excel COM 完成两份审核并输出 9 条异常。输入 SHA-256 未变。Linux 产品和 deb 交付待验证。
+
+**S1-F01 写入边界补充。** Aspose Rust 原样导入允许复制含 `INDIRECT` 和 `ADDRESS` 的公式，重算引擎负责求值并报告不支持的公式。S1 自动准备和重算保留外链，目标含计算链时在覆盖校验区前报错。该变更及新增回归仅完成静态检查，真实样本尚待重验。
+
+**S1-F01 单位贷款动态引用。** Aspose Rust 计算器复用工作簿内 A1 `INDIRECT` 引用解析，补齐 `COLUMN`、单位贷款使用的 `ADDRESS` 参数和 `CELL("address", 同表引用)`。原样导入允许 `CELL` 公式，工作簿内动态引用能读取目标表的当前值。补充两类真实公式结构的合成导入和重算回归、地址格式与动态引用失效回归。已用 Excel COM 核对合成预期，Rust 回归和两份真实样本尚待执行。
+
+**S1-F01 传统公式三引擎对拍。** 基于微软 Excel 函数文档的 78 项传统标量用例，Aspose Rust 与 BetterOffice 均对齐 Excel COM。Aspose Rust 补齐 PMT、TRIM、SUBSTITUTE、ADDRESS 表名参数，修正 TEXT 的文本、百分比和科学计数格式以及前置一元加号。Windows crate 单测 136 项和范围导入 19 项通过。两份真实单位贷款经 OOXML 编辑后由 Aspose Rust 重算，434 个 INDIRECT 缓存与 Excel COM 一致，2,144 个公式缓存中 2,143 个在对比容差内一致，另有 R62 受近零减法残差影响而增加 1 条审核异常。Aspose Rust 编辑同批样本仍被 VML 批注结构拒绝。去外链且仅移除计算链的债券诊断副本，1,210 个缓存与 COM 一致，0 条异常。六份原始输入 SHA-256 未变。
+
 **2026-11-13 后续验证与 Windows 交付（覆盖下条的当前验证状态）。** S2 修复短路求值、负数完整操作数代入、小数与零比较及指数/数值展开安全；针对性表达式 9、规则引擎 5、单位换算 6 项测试通过。内置 LO worker 已随当前 Windows Debug 测试目标及 Release 成功编译，但真实 LibreOffice、Linux 和麒麟安装切换仍未验收。Windows 全量包已内置 Python 3.12.10/Openpyxl 3.1.5，默认配置放 `config`，启动仅补齐 `config-real` 缺失文件，不覆盖用户已有配置；32 份来源资源哈希未变。Windows 版次由 EXE feature 决定，默认全量，`windows-s1s2` 为精简构建，不再读取目录旧 edition 标记；构建元数据仅用于本地打包核对，不入 ZIP。全量包不含快捷方式脚本/edition 文件。Linux 继续原标记方式，包资源保持 `config-defaults`，维护脚本保存/恢复实际配置，WSL 文件操作测试不替代真实 dpkg 验收。最新 Windows 配置/版次单测各 1 项、预检 9 项通过，Release 构建、ZIP/隔离运行时和覆盖解压检查通过；GUI 人工验收待用户完成。旧包首次迁移需先同版升级或先备份，防止旧包独立卸载发生在新 preinst 前。没有启动 Slint 迁移或创建 Worktree。
 
 **2026-11-13：移除独立 lo-convert（实现，未编译验收）。** 独立 crate/EXE、workspace/lock 条目、GUI 外部辅助程序自动查找和 deb 构建/安装引用已移除。保留 LO 现有批量重算代码及校验，迁至 Audit 主程序内部 `__audit-lo-worker`；Windows 继续内置原生 COM。LibreOffice 本体仍是可选外部软件，不是内置 Office/常驻 UNO。9 个校验单测及原 LO 集成/2、10、33 本手动测试已迁移，新增 worker 请求与不覆盖校验。当前仅静态检查，Windows/Linux 编译、真实 LO/COM 回归、打包均未执行。历史 lo-convert 验收记录不代表新 worker 已通过。

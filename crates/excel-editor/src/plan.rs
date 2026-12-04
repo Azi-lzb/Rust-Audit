@@ -118,6 +118,7 @@ pub enum EditOperationKind {
     SetFreezePanes,
     SetAutoFilter,
     DeleteSheet,
+    ReplaceSheetInPlace,
     SetSheetVisibility,
     SetCellFillColor,
     CopyRange,
@@ -273,6 +274,10 @@ pub enum EditOperation {
     DeleteSheet {
         name: String,
     },
+    /// Clear an existing worksheet's contents while retaining its identity and position.
+    ReplaceSheetInPlace {
+        name: String,
+    },
     SetSheetVisibility {
         sheet: String,
         visibility: SheetVisibility,
@@ -403,6 +408,7 @@ impl EditOperation {
             Self::SetFreezePanes { .. } => EditOperationKind::SetFreezePanes,
             Self::SetAutoFilter { .. } => EditOperationKind::SetAutoFilter,
             Self::DeleteSheet { .. } => EditOperationKind::DeleteSheet,
+            Self::ReplaceSheetInPlace { .. } => EditOperationKind::ReplaceSheetInPlace,
             Self::SetSheetVisibility { .. } => EditOperationKind::SetSheetVisibility,
             Self::SetCellFillColor { .. } => EditOperationKind::SetCellFillColor,
             Self::CopyRange { .. } => EditOperationKind::CopyRange,
@@ -542,7 +548,9 @@ impl EditOperation {
                     bail!("sheet rename requires non-empty old and new names");
                 }
             }
-            Self::CreateSheet { name } | Self::DeleteSheet { name } => {
+            Self::CreateSheet { name }
+            | Self::DeleteSheet { name }
+            | Self::ReplaceSheetInPlace { name } => {
                 if name.trim().is_empty() {
                     bail!("worksheet name must not be empty");
                 }
@@ -913,6 +921,15 @@ impl ExcelEditPlan {
             let deletes_sheet = self.operations.iter().any(
                 |operation| matches!(operation, EditOperation::DeleteSheet { name } if name == sheet),
             );
+            let replaces_sheet = self.operations.iter().any(
+                |operation| matches!(operation, EditOperation::ReplaceSheetInPlace { name } if name == sheet),
+            );
+            if replaces_sheet
+                && (allowed.contains(&PreservationRequirement::DefinedNames)
+                    || allowed.contains(&PreservationRequirement::SheetIdentityAndOrder))
+            {
+                bail!("in-place worksheet replacement must preserve defined names and sheet identity");
+            }
             let requires_delete_sheet = allowed.iter().any(|requirement| {
                 !matches!(
                     requirement,
@@ -920,10 +937,10 @@ impl ExcelEditPlan {
                         | PreservationRequirement::Relationships
                 )
             });
-            if requires_delete_sheet && !deletes_sheet {
+            if requires_delete_sheet && !deletes_sheet && !replaces_sheet {
                 bail!("drop_allowed for worksheet {sheet:?} requires an explicit DeleteSheet operation");
             }
-            if allowed.contains(&PreservationRequirement::Relationships) && !deletes_sheet {
+            if allowed.contains(&PreservationRequirement::Relationships) && !deletes_sheet && !replaces_sheet {
                 if !self
                     .preserve
                     .contains(&PreservationRequirement::Relationships)
@@ -963,6 +980,8 @@ pub enum EngineId {
     UmyaSpreadsheet,
     ExcelizeWorker,
     OpenpyxlWorker,
+    #[serde(alias = "aspose_rea")]
+    AsposeRust,
 }
 
 impl std::fmt::Display for EngineId {
@@ -972,6 +991,7 @@ impl std::fmt::Display for EngineId {
             Self::UmyaSpreadsheet => "umya_spreadsheet",
             Self::ExcelizeWorker => "excelize_worker",
             Self::OpenpyxlWorker => "openpyxl_worker",
+            Self::AsposeRust => "aspose_rust",
         })
     }
 }
@@ -1176,66 +1196,80 @@ impl ExcelModifier {
         self
     }
 
+    pub fn uses_only_backend(&self, engine: EngineId) -> bool {
+        matches!(self.backends.as_slice(), [backend] if backend.capability().engine == engine)
+    }
+
     pub fn route(&self, plan: &ExcelEditPlan) -> Vec<BackendRouteDecision> {
         self.backends
             .iter()
-            .map(|backend| {
-                let capability = backend.capability();
-                let opted_in_unverified = capability.status == CapabilityStatus::Unverified
-                    && self.unverified_engine_opt_ins.contains(&capability.engine);
-                let mut rejected_reasons = Vec::new();
-                if capability.status != CapabilityStatus::Passed && !opted_in_unverified {
-                    rejected_reasons.push(format!("capability status is {:?}", capability.status));
-                }
-                if capability.format != plan.format {
-                    rejected_reasons.push("input format is not covered".to_owned());
-                }
-                if !plan.workbook.inventory_complete {
-                    rejected_reasons.push("workbook feature inventory is incomplete".to_owned());
-                }
-                if !opted_in_unverified && !plan.operation_kinds().is_subset(&capability.operations)
-                {
-                    rejected_reasons
-                        .push("backend does not cover the whole operation batch".to_owned());
-                }
-                if !plan
-                    .workbook
-                    .features_present
-                    .is_subset(&capability.supported_features)
-                {
-                    rejected_reasons
-                        .push("present workbook objects exceed tested scope".to_owned());
-                }
-                if !opted_in_unverified && !plan.preserve.is_subset(&capability.preserved) {
-                    rejected_reasons
-                        .push("required preservation contract is not covered".to_owned());
-                }
-                if capability.platform != self.platform {
-                    rejected_reasons.push("runtime platform is not covered".to_owned());
-                }
-                match &capability.evidence {
-                    Some(evidence)
-                        if !evidence.sample_id.trim().is_empty()
-                            && !evidence.report_path.trim().is_empty()
-                            && !evidence.adapter_version.trim().is_empty()
-                            && !evidence.engine_version.trim().is_empty()
-                            && evidence.platform == self.platform => {}
-                    _ if opted_in_unverified => {}
-                    _ => rejected_reasons
-                        .push("passed capability has no matching evidence".to_owned()),
-                }
-                BackendRouteDecision {
-                    engine: capability.engine,
-                    eligible: rejected_reasons.is_empty(),
-                    rejected_reasons,
-                }
-            })
+            .map(|backend| self.route_backend(backend.capability(), plan))
             .collect()
+    }
+
+    fn route_backend(
+        &self,
+        capability: &BackendCapability,
+        plan: &ExcelEditPlan,
+    ) -> BackendRouteDecision {
+        let opted_in_unverified = capability.status == CapabilityStatus::Unverified
+            && self.unverified_engine_opt_ins.contains(&capability.engine);
+        let mut rejected_reasons = Vec::new();
+        if capability.status != CapabilityStatus::Passed && !opted_in_unverified {
+            rejected_reasons.push(format!("capability status is {:?}", capability.status));
+        }
+        if capability.format != plan.format {
+            rejected_reasons.push("input format is not covered".to_owned());
+        }
+        if !plan.workbook.inventory_complete {
+            rejected_reasons.push("workbook feature inventory is incomplete".to_owned());
+        }
+        if !opted_in_unverified && !plan.operation_kinds().is_subset(&capability.operations) {
+            rejected_reasons.push("backend does not cover the whole operation batch".to_owned());
+        }
+        if !plan
+            .workbook
+            .features_present
+            .is_subset(&capability.supported_features)
+        {
+            rejected_reasons.push("present workbook objects exceed tested scope".to_owned());
+        }
+        if !opted_in_unverified && !plan.preserve.is_subset(&capability.preserved) {
+            rejected_reasons.push("required preservation contract is not covered".to_owned());
+        }
+        if capability.platform != self.platform {
+            rejected_reasons.push("runtime platform is not covered".to_owned());
+        }
+        match &capability.evidence {
+            Some(evidence)
+                if !evidence.sample_id.trim().is_empty()
+                    && !evidence.report_path.trim().is_empty()
+                    && !evidence.adapter_version.trim().is_empty()
+                    && !evidence.engine_version.trim().is_empty()
+                    && evidence.platform == self.platform => {}
+            _ if opted_in_unverified => {}
+            _ => rejected_reasons.push("passed capability has no matching evidence".to_owned()),
+        }
+        BackendRouteDecision {
+            engine: capability.engine,
+            eligible: rejected_reasons.is_empty(),
+            rejected_reasons,
+        }
     }
 
     pub fn execute(
         &self,
         plan: &ExcelEditPlan,
+    ) -> std::result::Result<EditExecutionReport, ExcelModifierError> {
+        self.execute_with_backend_plans(plan, |_| Ok(plan))
+    }
+
+    /// Use an engine-specific plan or exclude that engine with a diagnostic.
+    /// Each accepted plan must use the original request's file paths and preservation contract.
+    pub fn execute_with_backend_plans<'a>(
+        &self,
+        plan: &'a ExcelEditPlan,
+        plan_for_backend: impl Fn(EngineId) -> std::result::Result<&'a ExcelEditPlan, &'static str>,
     ) -> std::result::Result<EditExecutionReport, ExcelModifierError> {
         plan.validate().map_err(|error| {
             execution_error(
@@ -1256,14 +1290,54 @@ impl ExcelModifier {
             )
         })?;
         let started = Instant::now();
-        let route = self.route(plan);
-        let eligible: Vec<_> = self
-            .backends
-            .iter()
-            .zip(route.iter())
-            .filter(|(_, decision)| decision.eligible)
-            .map(|(backend, decision)| (backend, decision.engine))
-            .collect();
+        let mut route = Vec::with_capacity(self.backends.len());
+        let mut eligible = Vec::new();
+        for backend in &self.backends {
+            let capability = backend.capability();
+            let engine = capability.engine;
+            match plan_for_backend(engine) {
+                Ok(engine_plan) => {
+                    if !std::ptr::eq(plan, engine_plan) {
+                        (|| {
+                            if engine_plan.request_id != plan.request_id
+                                || engine_plan.input != plan.input
+                                || engine_plan.output != plan.output
+                                || engine_plan.format != plan.format
+                                || engine_plan.workbook != plan.workbook
+                                || engine_plan.preserve != plan.preserve
+                                || engine_plan.drop_allowed.iter().any(|(sheet, allowed)| {
+                                    !plan.drop_allowed.get(sheet).is_some_and(|original| {
+                                        allowed.is_subset(original)
+                                    })
+                                })
+                            {
+                                bail!("engine-specific plan changes the request or relaxes preservation");
+                            }
+                            engine_plan.validate()
+                        })()
+                        .map_err(|error| {
+                            execution_error(
+                                ExcelModifierErrorKind::InvalidPlan,
+                                Some(engine),
+                                error.to_string(),
+                                &route,
+                                &[],
+                            )
+                        })?;
+                    }
+                    let decision = self.route_backend(capability, engine_plan);
+                    if decision.eligible {
+                        eligible.push((backend, engine, engine_plan));
+                    }
+                    route.push(decision);
+                }
+                Err(reason) => route.push(BackendRouteDecision {
+                    engine,
+                    eligible: false,
+                    rejected_reasons: vec![reason.to_owned()],
+                }),
+            }
+        }
         if eligible.is_empty() {
             let details = route
                 .iter()
@@ -1288,7 +1362,7 @@ impl ExcelModifier {
         let output_parent = parent_or_current(&plan.output);
         let extension = plan.format.extension();
         let mut attempts = Vec::new();
-        for (backend, engine) in eligible {
+        for (backend, engine, plan) in eligible {
             let attempt_started = Instant::now();
             // Every attempt receives a new copy of the original, never the
             // preceding backend's input or output.
@@ -2069,6 +2143,66 @@ mod tests {
         assert_eq!(report.attempts[1].outcome, BackendAttemptOutcome::Succeeded);
         assert_eq!(report.route_decisions.len(), 2);
         assert!(!attempts.iter().any(|(path, _)| path.exists()));
+    }
+
+    #[test]
+    fn fallback_routes_and_validates_the_plan_for_the_selected_backend() {
+        struct ReplacementValidator;
+        impl OutputValidator for ReplacementValidator {
+            fn validate(&self, plan: &ExcelEditPlan, output: &Path) -> Result<()> {
+                anyhow::ensure!(
+                    matches!(
+                        plan.operations.as_slice(),
+                        [EditOperation::ReplaceSheetInPlace { .. }]
+                    ),
+                    "expected the replacement plan"
+                );
+                PrefixValidator.validate(plan, output)
+            }
+        }
+
+        let directory = TestDir::new();
+        let plan = plan(&directory.0, vec![set_value()]);
+        let mut replacement = plan.clone();
+        replacement.operations = vec![EditOperation::ReplaceSheetInPlace {
+            name: "Rules".to_owned(),
+        }];
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let modifier = ExcelModifier::new(
+            "test-linux-x86_64",
+            vec![
+                backend(
+                    capability(EngineId::OoxmlPatch, [EditOperationKind::SetCellValue]),
+                    Action::UnsupportedBeforeWrite,
+                    Arc::clone(&observed),
+                ),
+                backend(
+                    capability(
+                        EngineId::AsposeRust,
+                        [EditOperationKind::ReplaceSheetInPlace],
+                    ),
+                    Action::Write,
+                    Arc::clone(&observed),
+                ),
+            ],
+            Arc::new(ReplacementValidator),
+        )
+        .unwrap();
+        let report = modifier
+            .execute_with_backend_plans(&plan, |engine| {
+                Ok(if engine == EngineId::AsposeRust {
+                    &replacement
+                } else {
+                    &plan
+                })
+            })
+            .unwrap();
+        assert_eq!(report.engine, EngineId::AsposeRust);
+        assert_eq!(
+            report.attempts[0].outcome,
+            BackendAttemptOutcome::RejectedBeforeWrite
+        );
+        assert!(plan.output.is_file());
     }
 
     #[test]

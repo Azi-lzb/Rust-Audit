@@ -1,0 +1,24 @@
+2026-12-04 Aspose Rust S1-F01 工作表批次与外链交接
+将 REA 6cbbd961025bac7561fdd58df96a3b2051c491b6 的 XLSX 工作表编辑、外链引用及范围导入增量移植到本仓库。S1-F01 显式 Aspose Rust 修改试验支持先创建依赖表，再导入数据和公式；既有审核规则表使用原位替换，保留工作表顺序和定义名称语义。ExcelModifier 和 S1-F01 写后校验继续生效，默认修改顺序保持不变。
+盘点器识别标准 externalLinkN.xml 部件。Aspose Rust 只在源和目标外链绝对身份一致且公式原样保留时继续。显式本地映射 API 已移植，Audit 暂未绑定真实债券映射，也未放宽公式文本校验。
+Windows Release 在 D:\RustBuild\audit 编译。范围导入回归 15 项、Audit Aspose Rust 定向回归 6 项通过。真实互联网金融（月度）样本创建并导入 3 张依赖表，候选通过 Audit 校验。独立比较同一审核副本，16 个公式缓存与 Excel COM 一致。真实单位贷款两份正确配对源通过规划，但均因校验区与共享公式相交而写前拒绝。真实债券通过包盘点并进入后端，完整批次因共享公式拒绝；单独验证 W152 时因相对外链未提供显式映射拒绝。拒绝样本未发布，核对所有源、模板和依赖工作簿 SHA-256 未变化。
+本机所查的业务模板目录没有实际审核规则表模板，原位替换由库级和 Audit 合成回归验证。未运行全量回归、Linux 验证或正式打包，未提交。
+
+同日补充共享公式导入。按源主格与成员格的坐标差展开成员公式，默认保留该成员在源表中的实际公式，相对引用另按显式选项计算导入偏移。写入目标前仅展开与实际写入交叠的共享组，保留其余成员的公式、缓存和样式。缺少主格或共享组声明不一致时，返回结构化错误。外链公式继续校验目标已有链接的身份，纯值导入不启用外链策略。
+新增非 A1 位置共享公式、局部覆盖目标共享组、独立相对平移、共享成员外链身份匹配及拒绝的库回归。Audit 侧在 S1-F01 合成用例中加入共享公式，经正常候选校验与发布路径核对展开后的公式。本次仅静态检查，回归未运行，真实债券和单位贷款样本待复验。
+
+同日后续实测。Windows Release 和 Linux 容器分别通过 17 项范围导入回归。Windows Audit 通过 6 项 Aspose Rust 定向回归以及 1 项自动优先和 PMT 回退测试。Windows AuditTools.exe 在 D:\RustBuild\audit\release 重新编译用于验收。
+去外链的债券样本仍含 calcChain，两个修改后端都会删除这条已失效的链，随后均被工作簿关系保留校验拒绝。仅删除诊断副本的 calcChain.xml、工作簿关系和 Content Types 声明后，两种修改引擎均完成 S1-F01。Excel COM 下两种副本 1,210 个公式缓存一致，均为 0 条审核异常。Aspose Rust 重算在「存量债券发行」AE88 返回 #VALUE!，其余 1,209 个缓存一致，最终增加 1 条公式异常。AE88 对返回空字符串的 AD88 使用了 TEXT(AD88,"0.00")。
+两份 2026-07-31 单位贷款走同一模板，均通过结构预检。Aspose Rust 编辑拒绝「存量单位贷款信息」N5 的 INDIRECT。改用 OOXML 编辑后，Aspose Rust 重算也在 N5 拒绝。OOXML 与 Excel COM 基线完成两份审核，输出 9 条公式异常。六份原始输入 SHA-256 未变。证据在 D:\RustBuild\audit\verification\rea-s1f01-20261204。此次验证未修改生产代码或分发包。
+
+按用户确认调整 S1-F01 的复制边界。Aspose Rust 原样导入保留 INDIRECT 及其 ADDRESS 参数，运行期引用由计算引擎处理；显式坐标平移仍拒绝 INDIRECT。S1 自动准备和重算保留既有外链声明、部件及其引用。目标已有计算链时，S1 覆盖校验区和 Aspose Rust 原位替换都在写前报错。补充 Audit 原样导入、重算准备时保留外链和计算链拒绝的合成回归。本轮仅静态检查，未编译或运行回归。
+
+单位贷款重算补充。两份已保存样本的 BetterOffice 和 Excel COM 缓存逐格核对，434 个 INDIRECT 公式一致，其中 332 个同时使用 ADDRESS。真实模板的另一类 INDIRECT 公式使用 CELL("address",同表引用)。Aspose Rust 已把现有 A1 INDIRECT 引用解析接入普通求值和聚合，补充 COLUMN、ADDRESS 两到四个参数及 CELL 的同表地址。当前 R1C1 INDIRECT、ADDRESS 的 sheet_text 和 CELL 的其他信息类型仍按不支持处理。补充地址格式、改变动态引用目标、导入后写入结果和外部引用错误回归。Excel COM 合成基准 N5=11、N6=24、G5=7，Rust 仅通过静态检查，两份真实单位贷款尚待复验。
+
+传统 Excel 公式对拍。按微软函数文档编制数学统计、条件、查找引用、文本、数字格式、日期、金融 7 组用例，使用同源缓存清除副本比较两个 Rust 引擎与 Excel COM。首轮 65 项三方对齐 57 项。补齐 PMT、TRIM、SUBSTITUTE、ADDRESS 的表名参数，以及 TEXT 对文本、百分比和科学计数格式的处理。基于真实样本增加前置加号的类型保留测试，修正跨工作簿导入的未加引号中文工作表名解析。最终 78 项三引擎对齐。Windows crate 单测 136 项、范围导入 19 项通过，Audit 回退回归通过，回退测试使用 PV。
+两份单位贷款 OOXML 编辑加 Aspose Rust 重算，434 个 INDIRECT 缓存全部对齐。2,144 个公式缓存中 2,143 个按比较容差一致；R62 因 P62 仍有 1.1641532182693481e-10 的减法残差而多报 1 条异常，另 9 条与 Excel COM 的 13 列明细一致。Aspose Rust 编辑已越过中文引用，随后由「存量单位贷款信息」的 VML 缺 shapetype 拒绝。债券诊断副本的 1,210 个缓存一致，两边均 0 条异常。未修改审核判定阈值，六份原始输入 SHA-256 不变。证据在 D:\RustBuild\audit\verification\legacy-formulas-20261204，本次未打包或提交。
+
+单位贷款 VML 和近零公式修复。工作表的各 VML 备注形状已内联声明标准类型时，允许缺少全局 shapetype。只在实际修改目标批注时校验和编辑目标绘图，其余绘图保留原字节。新增内联类型备注导入、未编辑绘图保留及最外层加减消去残差回归。Excel COM 确认括号内和函数内的中间残差应继续保留，根表达式加减按首操作数的浮点间隔处理。
+Windows Release 主程序和探针编译成功。137 项 crate 单测、21 项范围导入、Audit 7 项定向回归和 78 项传统公式三引擎对拍通过。两份单位贷款通过 Aspose Rust 编辑、自动重算、产品校验和发布。逐格核对两份副本的 2,144 个公式缓存与 Excel COM，含 434 个 INDIRECT。两份 P62 精确为 0、R62 为空，118 条批注的正文、作者和坐标相同，9 条异常的 13 列明细完全一致。产品默认 OOXML 编辑加 Aspose Rust 自动重算的异常明细也一致。
+三条计算路线使用同一 Aspose Rust 编辑后端，各跑三轮。两份工作簿合计的重算与端到端中位数，Aspose Rust 为 190 ms / 1,604 ms，BetterOffice 为 393 ms / 1,780 ms，Excel COM 为 2,415 ms / 6,283 ms。BetterOffice 的 9 条异常定位一致，其中两条的「对比值」有差异。六份原始输入 SHA-256 未变。报告在 D:\RustBuild\audit\verification\s1f01-note-roundoff-20261204\timings-and-parity.json。本轮未执行全量项目回归、Linux 构建或打包。
+本轮修改 crates/aspose-rea-xlsx/src/xlsx_legacy_notes.rs、xlsx_range_import.rs、independent_calc.rs、independent_calc/refs.rs、independent_calc/syntax.rs，补充 crates/aspose-rea-xlsx/tests/range_import.rs 和 audit-core/src/s1_recalculation.rs 的回归，并更新 DEVELOPMENT_GOAL.md 和本记录。

@@ -1301,7 +1301,9 @@ fn per_sheet_entries_match_after_plan<T: PartialEq>(
     let created = operations
         .iter()
         .filter_map(|operation| match operation {
-            EditOperation::CreateSheet { name } | EditOperation::CreateSheetAt { name, .. } => {
+            EditOperation::CreateSheet { name }
+            | EditOperation::CreateSheetAt { name, .. }
+            | EditOperation::ReplaceSheetInPlace { name } => {
                 Some(name.as_str())
             }
             _ => None,
@@ -4958,14 +4960,7 @@ fn validate_preserved_values(
             _ => None,
         })
         .collect();
-    let deleted: BTreeSet<String> = plan
-        .operations
-        .iter()
-        .filter_map(|operation| match operation {
-            EditOperation::DeleteSheet { name } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    let (_, deleted) = sheet_name_changes(&plan.operations);
     for old_sheet in source {
         if deleted.contains(&old_sheet.name) {
             continue;
@@ -5163,7 +5158,7 @@ fn validate_preserved_merges(
     }
     for operation in &plan.operations {
         match operation {
-            EditOperation::CreateSheet { name } => {
+            EditOperation::CreateSheet { name } | EditOperation::ReplaceSheetInPlace { name } => {
                 expected.entry(name.clone()).or_default();
             }
             EditOperation::CreateSheetAt { name, .. } => {
@@ -5260,7 +5255,9 @@ fn sheet_name_changes(
     let deleted = operations
         .iter()
         .filter_map(|operation| match operation {
-            EditOperation::DeleteSheet { name } => Some(name.clone()),
+            EditOperation::DeleteSheet { name } | EditOperation::ReplaceSheetInPlace { name } => {
+                Some(name.clone())
+            }
             _ => None,
         })
         .collect();

@@ -138,7 +138,7 @@ impl S1RecalculationSession {
 
     /// S1-F01 校验区域重算的引擎路由入口。
     ///
-    /// 优先级（用户确认 2026-11-08）：**betteroffice（纯 Rust）→ COM（Windows）
+    /// 优先级：**Aspose Rust → betteroffice（纯 Rust）→ COM（Windows）
     /// → LibreOffice（Linux）→ 明确报错**。betteroffice 拒绝（预算耗尽 /
     /// #NAME? / 循环引用 / 打开失败）时按 `PYTOOLS_BO_CALC_FALLBACK` 回退，
     /// 回退原因写进报告 engine 字段留痕；`FALLBACK=none` 时明确失败，绝不静默
@@ -153,6 +153,11 @@ impl S1RecalculationSession {
             "engineRequest":self.engine_request,"betterofficeEnabled":bo_config.enabled,"rounds":bo_config.rounds,
             "fallbackCom":bo_config.fallback_com,"fallbackLibreOffice":bo_config.fallback_libreoffice}));
         let mut bo_fallback_reason: Option<String> = None;
+        if self.engine_request == "auto" && aspose_rust_auto_enabled() {
+            if let Ok(report) = try_aspose_rust(input_path.as_ref(), output_path.as_ref()) {
+                return Ok(report);
+            }
+        }
         if bo_config.enabled {
             match self.recalculate_betteroffice(
                 input_path.as_ref(),
@@ -187,7 +192,7 @@ impl S1RecalculationSession {
         self.engine_request == "auto"
     }
 
-    /// betteroffice 首选尝试：在工作副本上原地重算，成功后按既有验证器校验
+    /// BetterOffice 备用重算：在工作副本上原地重算，成功后按既有验证器校验
     /// 并原子发布（与 COM/LO 同一条 finish_recalculation 路径）。
     fn recalculate_betteroffice(
         &mut self,
@@ -208,12 +213,11 @@ impl S1RecalculationSession {
         let baseline = destination_staging.path().join("recalc-baseline.xlsx");
         std::fs::copy(&input, &baseline)
             .with_context(|| format!("为 betteroffice 重算准备基线副本：{}", baseline.display()))?;
-        let repair = crate::excel_open_repair::repair_audit_copy_for_excel(&baseline);
+        let repair = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
         if repair.changed {
             eprintln!(
-                "S1-F01 审核副本 OOXML 规范化（betteroffice 路由）：shared_ref={} quoted={} external={} pane={}",
-                repair.shared_formula_ref_fixed, repair.quoted,
-                repair.external_ref_fixed, repair.pane_fixed
+                "S1-F01 审核副本 OOXML 规范化（betteroffice 路由）：shared_ref={} quoted={} pane={}",
+                repair.shared_formula_ref_fixed, repair.quoted, repair.pane_fixed
             );
         }
         let candidate = destination_staging.path().join("recalculated.xlsx");
@@ -248,7 +252,7 @@ impl S1RecalculationSession {
         let baseline = staging.path().join("recalc-baseline.xlsx");
         std::fs::copy(&input_path, &baseline)
             .with_context(|| format!("为 sidecar 重算准备基线副本：{}", baseline.display()))?;
-        let _ = crate::excel_open_repair::repair_audit_copy_for_excel(&baseline);
+        let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
         let candidate = staging.path().join("recalculated.xlsx");
         if let Err(error) = self.ensure_started() {
             self.stop_process();
@@ -636,7 +640,7 @@ impl S1RecalculationSession {
             crate::native_recalculation::prepare_engine_input(&input, engine_staging.path(), true)?;
         // 安全边界：只对交给引擎的临时副本做规范化，绝不回写调用方 input；
         // 该副本同时作为重算后的比对基线（见 recalculate_betteroffice 说明）。
-        let _ = crate::excel_open_repair::repair_audit_copy_for_excel(&prepared);
+        let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&prepared);
         let engine_output = engine_staging.path().join("native-com-result.xlsx");
         let candidate = destination_staging.path().join("recalculated.xlsx");
 
@@ -900,7 +904,7 @@ pub fn recalculate_s1_formula_copy_batch(
         "S1 批次重算仅支持 auto/lo（LibreOffice）：{engine_request}"
     );
     ensure!(!pairs.is_empty(), "S1 批次重算没有输入工作簿");
-    // betteroffice 优先（Windows / Linux 同一路由）：逐本先试 betteroffice，
+    // 逐本先试 Aspose Rust，再按设置尝试 BetterOffice。
     // 只有被拒绝的才进入 LibreOffice 批处理——批量语义（一次 soffice 调用）
     // 保持不变，本函数只负责收窄待转换集合。
     let bo_config = crate::bo_calc::BoCalcConfig::from_app();
@@ -908,13 +912,14 @@ pub fn recalculate_s1_formula_copy_batch(
         (0..pairs.len()).map(|_| None).collect();
     let mut betteroffice_reasons: Vec<Option<String>> = (0..pairs.len()).map(|_| None).collect();
     let mut pending_pairs: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
-    if bo_config.enabled && engine_request == "auto" {
-        // betteroffice 是进程内纯 Rust：按本并行（每本独立 Workbook，无共享
+    let aspose_enabled = aspose_rust_auto_enabled();
+    if engine_request == "auto" && (aspose_enabled || bo_config.enabled) {
+        // 两个进程内引擎按本并行（每本独立 Workbook，无共享
         // 可变状态）。大簿是瓶颈，并发放在外层；线程数取可用核数与本数较小者。
         let results: Vec<std::result::Result<S1RecalculationReport, String>> = pairs
             .par_iter()
             .map(|(input, output)| {
-                recalculate_with_betteroffice(input, output, &bo_config)
+                recalculate_with_rust_engines(input, output, &bo_config, aspose_enabled)
                     .map_err(|error| format!("{error:#}"))
             })
             .collect();
@@ -922,19 +927,23 @@ pub fn recalculate_s1_formula_copy_batch(
             match result {
                 Ok(report) => betteroffice_outcomes[index] = Some(report),
                 Err(reason) => {
-                    if !bo_config.fallback_available() {
+                    if bo_config.enabled && !bo_config.fallback_available() {
                         return Err(anyhow::anyhow!(
                             "betteroffice 校验区域重算不可采用且未配置可用回退：{reason}"
                         ));
                     }
-                    betteroffice_reasons[index] = Some(format!("betteroffice 回退（{reason}）"));
+                    betteroffice_reasons[index] = Some(if bo_config.enabled {
+                        format!("betteroffice 回退（{reason}）")
+                    } else {
+                        format!("Aspose Rust 回退（{reason}）")
+                    });
                     let (input, output) = &pairs[index];
                     pending_pairs.push((index, input.clone(), output.clone()));
                 }
             }
         }
         if pending_pairs.is_empty() {
-            // 全部由 betteroffice 完成：无需启动 LibreOffice。
+            // 全部由进程内引擎完成：无需启动 LibreOffice。
             return Ok(betteroffice_outcomes);
         }
     } else {
@@ -975,7 +984,7 @@ pub fn recalculate_s1_formula_copy_batch(
             .join(format!("baseline-{sequence}.xlsx"));
         std::fs::copy(input, &baseline)
             .with_context(|| format!("为批量重算准备基线副本：{}", input.display()))?;
-        let _ = crate::excel_open_repair::repair_audit_copy_for_excel(&baseline);
+        let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
         batch_baselines.push(baseline.clone());
         let (_, _, output) = &pending_pairs[sequence];
         pending.push((baseline, output.clone()));
@@ -1094,6 +1103,9 @@ pub fn recalculate_s1_formula_copy(
     output_path: impl AsRef<Path>,
     engine_request: &str,
 ) -> Result<S1RecalculationReport> {
+    if matches!(engine_request, "aspose-rust" | "aspose-rea") {
+        return recalculate_with_aspose_rust(input_path.as_ref(), output_path.as_ref());
+    }
     ensure!(
         S1_CALC_ENGINES.contains(&engine_request),
         "S1 公式重算引擎必须是 auto、excel、wps 或 lo：{engine_request}"
@@ -1115,10 +1127,13 @@ pub fn recalculate_s1_formula_copy(
     // Excel COM 打开修复：与 GUI 主路径（execute_s1_formula_copy_*）同一口径。
     // 本函数也被 CLI/诊断入口直接调用，若不在此修复，shared formula 的 ref
     // 错位会让重算守卫误判「重算改变公式」。
-    // betteroffice（纯 Rust）优先——Windows 与 Linux 同一路由：
-    // betteroffice → Audit 内置 worker（Windows COM / LibreOffice）。
     let bo_config = crate::bo_calc::BoCalcConfig::from_app();
     let mut bo_fallback_reason: Option<String> = None;
+    if engine_request == "auto" && aspose_rust_auto_enabled() {
+        if let Ok(report) = try_aspose_rust(input_path.as_ref(), output_path.as_ref()) {
+            return Ok(report);
+        }
+    }
     if bo_config.enabled && engine_request == "auto" {
         match recalculate_with_betteroffice(input_path.as_ref(), output_path.as_ref(), &bo_config) {
             Ok(report) => return Ok(report),
@@ -1146,7 +1161,7 @@ pub fn recalculate_s1_formula_copy(
     let baseline = staging.path().join("recalc-baseline.xlsx");
     std::fs::copy(&input_path, &baseline)
         .with_context(|| format!("为 sidecar 重算准备基线副本：{}", baseline.display()))?;
-    let _ = crate::excel_open_repair::repair_audit_copy_for_excel(&baseline);
+    let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
     let sidecar_input = sidecar_io_path(&baseline);
     let sidecar_output = sidecar_io_path(&candidate);
     let command = Command::new(&sidecar_path)
@@ -1192,7 +1207,7 @@ fn recalculate_with_betteroffice(
     let baseline = destination_staging.path().join("recalc-baseline.xlsx");
     std::fs::copy(&input, &baseline)
         .with_context(|| format!("为 betteroffice 重算准备基线副本：{}", baseline.display()))?;
-    let _ = crate::excel_open_repair::repair_audit_copy_for_excel(&baseline);
+    let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
     let candidate = destination_staging.path().join("recalculated.xlsx");
     std::fs::copy(&baseline, &candidate)
         .with_context(|| format!("为 betteroffice 重算准备工作副本：{}", candidate.display()))?;
@@ -1205,6 +1220,58 @@ fn recalculate_with_betteroffice(
     let mut report = finish_recalculation(&baseline, &output, &candidate, report, started)?;
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)
+}
+
+fn recalculate_with_rust_engines(
+    input: &Path,
+    output: &Path,
+    bo_config: &crate::bo_calc::BoCalcConfig,
+    aspose_enabled: bool,
+) -> Result<S1RecalculationReport> {
+    if aspose_enabled {
+        match try_aspose_rust(input, output) {
+            Ok(report) => return Ok(report),
+            Err(error) if !bo_config.enabled => return Err(error),
+            Err(_) => {}
+        }
+    }
+    recalculate_with_betteroffice(input, output, bo_config)
+}
+
+fn aspose_rust_auto_enabled() -> bool {
+    !matches!(
+        crate::app_settings::AppSettings::load().bo_calc_engine(),
+        Some("com" | "off")
+    )
+}
+
+fn try_aspose_rust(input: &Path, output: &Path) -> Result<S1RecalculationReport> {
+    let result = recalculate_with_aspose_rust(input, output);
+    if let Err(error) = &result {
+        crate::gui_diagnostics::trace(
+            "aspose_rust_calculation_refused",
+            serde_json::json!({"file": input, "reason": format!("{error:#}")}),
+        );
+    }
+    result
+}
+
+fn recalculate_with_aspose_rust(input: &Path, output: &Path) -> Result<S1RecalculationReport> {
+    let started = Instant::now();
+    let (input, output, staging) = prepare_recalculation_paths(input, output)?;
+    let baseline = staging.path().join("recalc-baseline.xlsx");
+    fs::copy(&input, &baseline).context("为 Aspose Rust 重算准备基线副本")?;
+    let _ = crate::excel_open_repair::repair_s1_copy_for_recalculation(&baseline);
+    let candidate = staging.path().join("recalculated.xlsx");
+    aspose_rea_xlsx::independent_calc::recalculate_copy(&baseline, &candidate)
+        .context("Aspose Rust 重算候选工作簿")?;
+    finish_recalculation(
+        &baseline,
+        &output,
+        &candidate,
+        serde_json::json!({"status": "recalculated", "engine": "Aspose Rust"}),
+        started,
+    )
 }
 
 fn prepare_recalculation_paths(
@@ -1493,7 +1560,7 @@ pub fn s1_recalculated_filename(index: usize, source_path: impl AsRef<Path>) -> 
     Ok(format!("{index:04}-{safe}-recalculated.xlsx"))
 }
 
-/// betteroffice（纯 Rust 计算引擎）的报告名。vendor 版计算引擎作为首选
+/// betteroffice（纯 Rust 计算引擎）的报告名。vendor 版计算引擎作为备用
 /// 路由后，实际引擎不再只有 Office COM / LibreOffice 三选一。
 const BETTEROFFICE_ENGINE: &str = "betteroffice (pure Rust)";
 
@@ -1502,7 +1569,7 @@ fn is_betteroffice_engine(engine: &str) -> bool {
 }
 
 fn validate_s1_engine(engine: &str) -> Result<()> {
-    if is_betteroffice_engine(engine) {
+    if engine == "Aspose Rust" || is_betteroffice_engine(engine) {
         // 回退实现串（"…；betteroffice 回退（原因）"）也归此分支：
         // 结果来自被接受的平台引擎，回退原因仅作留痕。
         return Ok(());
@@ -1614,6 +1681,58 @@ mod tests {
     use excel_reader::CellValue;
     use excel_writer::Workbook;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn rust_calculation_prefers_aspose_and_falls_back_for_pv() -> Result<()> {
+        let root = TestDirectory::create()?;
+        let config = crate::bo_calc::BoCalcConfig {
+            enabled: true,
+            max_visits: None,
+            rounds: 2,
+            strip_style_cells: false,
+            fallback_com: false,
+            fallback_libreoffice: false,
+        };
+        for (name, formula, engine, expected) in [
+            ("sum", "=SUM(2,3)", "Aspose Rust", 5.0),
+            (
+                "pmt",
+                "=PMT(0.01,12,1000)",
+                "Aspose Rust",
+                -88.84878867834168,
+            ),
+            ("terminal_roundoff", "=0.3-(0.1+0.2)", "Aspose Rust", 0.0),
+            (
+                "pv",
+                "=PV(0.01,12,-100)",
+                BETTEROFFICE_ENGINE,
+                1125.5077473484635,
+            ),
+        ] {
+            let input = root.join(&format!("{name}-input.xlsx"));
+            let output = root.join(&format!("{name}-output.xlsx"));
+            let mut workbook = Workbook::new();
+            workbook.add_worksheet().write_formula(0, 0, formula)?;
+            workbook.save(&input)?;
+            let before = fs::read(&input)?;
+
+            let report = recalculate_with_rust_engines(&input, &output, &config, true)?;
+            assert_eq!(report.engine, engine);
+            assert_eq!(fs::read(&input)?, before);
+            let sheets = excel_reader::read_value_columns(&output, 1)?;
+            let actual = match sheets[0].values.get("A1") {
+                Some(CellValue::Number(value)) => *value,
+                Some(CellValue::Integer(value)) => *value as f64,
+                other => panic!("unexpected formula cache: {other:?}"),
+            };
+            if expected == 0.0 {
+                assert_eq!(actual, 0.0, "{formula}");
+            } else {
+                assert!((actual - expected).abs() < 1e-9, "{formula}: {actual}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn recalculated_filename_is_safe_and_keeps_original_stem() {

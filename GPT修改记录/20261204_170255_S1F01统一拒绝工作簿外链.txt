@@ -1,0 +1,6 @@
+时间 2026-12-04 17:02。执行者 Codex。Rust-Audit main，修改前后 HEAD abe6c91。保留现有未提交改动。
+
+S1-F01 在构建编辑计划时检查公式模板、报送工作簿和实际导入的依赖工作簿。发现已登记外链或公式中的外部工作簿引用时，提示具体文件及修正方向。在外链检查通过后才创建缓存清除副本。Aspose Rust 修改适配器按相同策略拒绝外链，不启用外链映射或保留选项。自动修改顺序仍为 OOXML、Aspose Rust、可用的 openpyxl、Umya。
+
+修改 audit-core/src/s1_formula_copy.rs、audit-core/src/excel_route.rs、audit-core/frontend/web/index.html、DEVELOPMENT_GOAL.md。组件版本 Audit 核心仍为 0.1.0。无需迁移设置或 VBA，无删除文件。回滚仅撤销本轮外链统一拒绝的改动。
+补充模板外链索引、公式直接写入文件路径、报送文件和导入依赖报错用例。完成静态检查，本轮未编译、运行回归、打包或提交。

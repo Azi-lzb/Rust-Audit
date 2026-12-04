@@ -4,6 +4,7 @@ members = [
     "crates/excel-reader",
     "crates/excel-writer",
     "crates/excel-editor",
+    "crates/aspose-rea-xlsx",
     "crates/ooxml-patch",
     "audit-core",
 ]

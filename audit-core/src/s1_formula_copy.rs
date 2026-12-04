@@ -7,8 +7,8 @@ use crate::models::CopyRange;
 use crate::s1_template_rules::{load_s1_template_rule_plan, S1TemplateRuleSummary};
 use anyhow::{ensure, Context, Result};
 use excel_editor::{
-    inspect_xlsx_profile, EditExecutionReport, EditOperation, ExcelEditPlan, ExcelModifier,
-    PreservationRequirement, RangeStyleMode, WorkbookProfile,
+    inspect_xlsx_profile, EditExecutionReport, EditOperation, EngineId, ExcelEditPlan, ExcelModifier,
+    PreservationRequirement, RangeStyleMode, WorkbookFeature, WorkbookProfile,
 };
 use excel_reader::{read_workbook, SheetDump, WorkbookDump};
 use regex::Regex;
@@ -33,6 +33,64 @@ pub struct S1FormulaCopyEditPlan {
     pub external_profile: Option<WorkbookProfile>,
     pub external_plan: Option<S1ExternalSheetPlan>,
     pub template_summary: S1TemplateRuleSummary,
+}
+
+impl S1FormulaCopyEditPlan {
+    /// Prepare the explicit Aspose Rust plan for callers that export one plan.
+    pub fn configure_for_modifier(&mut self, modifier: &ExcelModifier) -> Result<()> {
+        if modifier.uses_only_backend(EngineId::AsposeRust) {
+            let plan = self.aspose_edit_plan();
+            plan.validate()?;
+            self.edit_plan = plan;
+        }
+        Ok(())
+    }
+
+    fn execute_with_modifier(&mut self, modifier: &ExcelModifier) -> Result<EditExecutionReport> {
+        let aspose_plan = self.aspose_edit_plan();
+        let report = modifier.execute_with_backend_plans(&self.edit_plan, |engine| {
+            if engine == EngineId::AsposeRust {
+                Ok(&aspose_plan)
+            } else {
+                Ok(&self.edit_plan)
+            }
+        })?;
+        if report.engine == EngineId::AsposeRust {
+            // The business validator checks the same operations as the backend.
+            self.edit_plan = aspose_plan;
+        }
+        Ok(report)
+    }
+
+    fn aspose_edit_plan(&self) -> ExcelEditPlan {
+        let mut plan = self.edit_plan.clone();
+        let operations = std::mem::take(&mut plan.operations);
+        let mut operations = operations.into_iter().peekable();
+        let mut creates = Vec::new();
+        let mut remaining = Vec::new();
+        while let Some(operation) = operations.next() {
+            match operation {
+                EditOperation::DeleteSheet { name }
+                    if matches!(operations.peek(),
+                        Some(EditOperation::CreateSheet { name: created })
+                        if name.eq_ignore_ascii_case(created)) =>
+                {
+                    operations.next();
+                    if let Some(allowed) = plan.drop_allowed.get_mut(&name) {
+                        allowed.remove(&PreservationRequirement::DefinedNames);
+                        allowed.remove(&PreservationRequirement::SheetIdentityAndOrder);
+                    }
+                    remaining.push(EditOperation::ReplaceSheetInPlace { name });
+                }
+                EditOperation::CreateSheet { .. } => creates.push(operation),
+                _ => remaining.push(operation),
+            }
+        }
+        // Dependency sheets may refer to one another before their contents are imported.
+        creates.extend(remaining);
+        plan.operations = creates;
+        plan
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,12 +324,12 @@ where
     // 为 "C14:C48"——两侧 calamine 展开从属格得到不同文本，跨路由对拍出现
     // 假阳性。现在两条路由的副本统一归一。
     //
-    // 修复内容（均为公式语义不变的规范化）：表名裸引用补引号、外部引用剥离、
-    // 冻结窗格矛盾修正、shared formula ref 起点归一到主格。
+    // 修复内容：本地表名裸引用补引号、冻结窗格矛盾修正、
+    // shared formula ref 起点归一到主格。保留外部引用及其包部件。
     // 失败或无需修复时保持副本原样，绝不打断审核流程。
     let _ = excel_open_repair_requested;
     let repair =
-        crate::excel_open_repair::repair_audit_copy_for_excel(&prepared.cacheless_formula_copy);
+        crate::excel_open_repair::repair_s1_copy_for_recalculation(&prepared.cacheless_formula_copy);
     if repair.changed {
         prepared.excel_open_repair = Some(repair);
     }
@@ -335,6 +393,15 @@ fn prepare_s1_formula_copy(
     ensure!(output_parent.is_dir(), "S1 公式审核输出目录不存在");
 
     let staging = S1FormulaCopyStagingDirectory::create(output_parent)?;
+    let editor_output = staging.path().join("formula-copy.xlsx");
+    let mut prepared = build_s1_formula_copy_edit_plan(
+        target_workbook,
+        template_workbook,
+        &editor_output,
+        mapping_config,
+        external_workbook,
+    )?;
+
     let cacheless_target = staging.path().join("formula-source.xlsx");
     let cache_report = prepare_s1_recalculation_source_copy(target_workbook, &cacheless_target)
         .context("准备 S1 公式重算源副本")?;
@@ -342,19 +409,9 @@ fn prepare_s1_formula_copy(
         .as_ref()
         .map(|report| report.cache_values_removed)
         .unwrap_or_default();
-    let editor_input = if cache_report.is_some() {
-        cacheless_target.as_path()
-    } else {
-        target_workbook
-    };
-    let editor_output = staging.path().join("formula-copy.xlsx");
-    let prepared = build_s1_formula_copy_edit_plan(
-        editor_input,
-        template_workbook,
-        &editor_output,
-        mapping_config,
-        external_workbook,
-    )?;
+    if cache_report.is_some() {
+        prepared.edit_plan.input = cacheless_target;
+    }
     let template_rule_comments_imported =
         prepared
             .edit_plan
@@ -387,8 +444,8 @@ fn prepare_s1_formula_copy(
         .as_ref()
         .map(|plan| plan.sheets.len())
         .unwrap_or_default();
-    let edit = modifier
-        .execute(&prepared.edit_plan)
+    let edit = prepared
+        .execute_with_modifier(modifier)
         .context("通过 Excel-Core 复制 S1 模板公式和外部数据")?;
     ensure!(
         edit.output == editor_output,
@@ -672,6 +729,16 @@ pub fn build_s1_formula_copy_edit_plan(
         !same_path(&target_canonical, &template_canonical),
         "S1 公式复制目标与模板必须是不同工作簿"
     );
+    let template_profile =
+        inspect_xlsx_profile(template_workbook).context("检查 S1 公式模板结构")?;
+    reject_s1_workbook_links(&template_profile, "公式模板", template_workbook)?;
+    let target_profile = inspect_xlsx_profile(target_workbook).context("检查 S1 目标工作簿结构")?;
+    reject_s1_workbook_links(&target_profile, "报送工作簿", target_workbook)?;
+    ensure!(
+        !ooxml_patch::has_workbook_calculation_chain(&target_canonical)
+            .context("检查 S1 目标工作簿计算链")?,
+        "S1 公式复制目标含计算链（calcChain）。覆盖校验区域会使计算链失效，已停止复制"
+    );
 
     let template = load_s1_template_rule_plan(template_workbook, mapping_config)
         .context("解析 S1 公式复制模板规则")?;
@@ -679,7 +746,6 @@ pub fn build_s1_formula_copy_edit_plan(
         !template.definition.copy_ranges.is_empty(),
         "S1 模板没有可复制的公式区域"
     );
-    let target_profile = inspect_xlsx_profile(target_workbook).context("检查 S1 目标工作簿结构")?;
     let target_sheet_names = excel_reader::read_xlsx_sheet_names_ooxml(target_workbook)
         .context("读取 S1 目标工作簿工作表名")?;
     let rule_sheet_copy_range = template.rule_sheet_copy_range.clone();
@@ -692,8 +758,6 @@ pub fn build_s1_formula_copy_edit_plan(
             range.sheet_name
         );
     }
-    let template_profile =
-        inspect_xlsx_profile(template_workbook).context("检查 S1 公式模板结构")?;
     let (external_plan, external_profile) = if let Some(external_path) = external_workbook {
         ensure!(external_path.is_file(), "S1 外部数据工作簿不存在");
         ensure!(
@@ -724,6 +788,11 @@ pub fn build_s1_formula_copy_edit_plan(
             validation_formulas.iter().map(String::as_str),
             &external_dump.sheets,
         )?;
+        let external_profile =
+            inspect_xlsx_profile(&external_canonical).context("检查 S1 外部数据工作簿结构")?;
+        if !selected_names.is_empty() {
+            reject_s1_workbook_links(&external_profile, "外部数据工作簿", external_path)?;
+        }
         let target_names = target_sheet_names
             .iter()
             .map(|name| name.to_lowercase())
@@ -744,8 +813,6 @@ pub fn build_s1_formula_copy_edit_plan(
                 source_range: used_range(sheet)?,
             });
         }
-        let external_profile =
-            inspect_xlsx_profile(&external_canonical).context("检查 S1 外部数据工作簿结构")?;
         (
             Some(S1ExternalSheetPlan {
                 workbook: external_canonical,
@@ -956,6 +1023,17 @@ pub fn build_s1_formula_copy_edit_plan(
     })
 }
 
+fn reject_s1_workbook_links(profile: &WorkbookProfile, role: &str, path: &Path) -> Result<()> {
+    ensure!(
+        !profile
+            .features_present
+            .contains(&WorkbookFeature::ExternalLinks),
+        "S1-F01 {role}含 Excel 工作簿外链：{}。请检查该文件的公式、定义名称和工作簿链接，改用本工作簿内的数据后重试。",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Check the copied S1 workbook against the exact source ranges before any
 /// external formula engine is allowed to recalculate it. Formula text and
 /// literal input values are compared independently; saved formula caches are
@@ -984,6 +1062,15 @@ fn validate_s1_formula_copy_candidate(
     let mut source_workbooks = BTreeMap::<PathBuf, WorkbookDump>::new();
     for operation in &prepared.edit_plan.operations {
         match operation {
+            EditOperation::ReplaceSheetInPlace { name } => {
+                ensure!(
+                    expected_formulas.contains_key(name),
+                    "S1 复制计划要替换的工作表不存在：{name:?}"
+                );
+                expected_formulas.insert(name.clone(), BTreeMap::new());
+                expected_values.insert(name.clone(), BTreeMap::new());
+                expected_comments.insert(name.clone(), BTreeMap::new());
+            }
             EditOperation::DeleteSheet { name } => {
                 let index = expected_sheet_order
                     .iter()
@@ -2352,6 +2439,278 @@ mod tests {
     }
 
     #[test]
+    fn aspose_rust_imports_s1_formula_and_comments_through_audit_validator() -> Result<()> {
+        use std::io::Read;
+        use umya_spreadsheet::{CellFormula, CellFormulaValues};
+
+        let directory = temporary_directory();
+        let target = directory.join("target.xlsx");
+        let template = directory.join("template.xlsx");
+        let output = directory.join("candidate.xlsx");
+        write_target(&target);
+        write_template(&template);
+        add_comment(&target, "检查表", "A1", "Source User", "old source note");
+        add_comment(&target, "检查表", "C1", "Source User", "outside source note");
+        add_comment(&template, "检查表", "A1", "Template Author", "validation note");
+        let mut shared_template = umya_spreadsheet::reader::xlsx::read(&template)?;
+        let sheet = shared_template
+            .get_sheet_by_name_mut("检查表")
+            .context("find shared formula worksheet")?;
+        let indirect = r#"SUM(INDIRECT("检查表!"&ADDRESS(ROW(C2),COLUMN(C2))))"#;
+        sheet.get_cell_value_mut("A2").set_formula(indirect);
+        for (address, text) in [("B1", "$A1+C$1"), ("B2", "")] {
+            let mut formula = CellFormula::default();
+            formula.set_formula_type(CellFormulaValues::Shared);
+            formula.set_shared_index(7).set_text(text);
+            sheet.get_cell_value_mut(address).set_formula_obj(formula);
+        }
+        umya_spreadsheet::writer::xlsx::write(&shared_template, &template)?;
+        let target_before = fs::read(&target)?;
+        let template_before = fs::read(&template)?;
+        let mut prepared =
+            build_s1_formula_copy_edit_plan(&target, &template, &output, None, None)?;
+        let (modifier, _) =
+            crate::excel_route::production_modifier_with_edit_engine("S1-F01", "aspose-rust")?;
+        let report = prepared.execute_with_modifier(&modifier)?;
+        assert_eq!(report.engine, EngineId::AsposeRust);
+        validate_s1_formula_copy_candidate(&prepared, &output)?;
+        let candidate = aspose_rea_xlsx::XlsxEditor::open(&output)?;
+        assert_eq!(
+            candidate
+                .read_cell("检查表", "A2")?
+                .unwrap()
+                .formula
+                .as_deref(),
+            Some(indirect)
+        );
+        assert_eq!(
+            candidate
+                .read_cell("检查表", "B2")?
+                .unwrap()
+                .formula
+                .as_deref(),
+            Some("$A2+C$1")
+        );
+        let notes = excel_reader::read_ooxml_comments(&output)?;
+        assert_eq!(notes["检查表"]["A1"].text, "validation note");
+        assert_eq!(notes["检查表"]["A1"].author.as_deref(), Some("Template Author"));
+        assert_eq!(notes["检查表"]["C1"].text, "outside source note");
+        let mut workbook_xml = String::new();
+        zip::ZipArchive::new(fs::File::open(&output)?)?
+            .by_name("xl/workbook.xml")?
+            .read_to_string(&mut workbook_xml)?;
+        let workbook = roxmltree::Document::parse(&workbook_xml)?;
+        let calc = workbook
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name("calcPr"))
+            .context("expected workbook calculation properties")?;
+        assert_eq!(calc.attribute("fullCalcOnLoad"), Some("1"));
+        assert_eq!(calc.attribute("forceFullCalc"), Some("1"));
+        assert_eq!(fs::read(&target)?, target_before);
+        assert_eq!(fs::read(&template)?, template_before);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn aspose_rust_creates_dependency_sheet_before_importing_audit_formulas() -> Result<()> {
+        let directory = S1FormulaCopyStagingDirectory::create(&std::env::temp_dir())?;
+        let target = directory.path().join("target.xlsx");
+        let template = directory.path().join("template.xlsx");
+        let external = directory.path().join("dependency.xlsx");
+        let output = directory.path().join("candidate.xlsx");
+        write_target(&target);
+        write_template_with_formula(&template, "='外部维表'!C4");
+        let mut dependency = Workbook::new();
+        let sheet = dependency.add_worksheet();
+        sheet.set_name("外部维表")?;
+        sheet.write_number(3, 2, 42.0)?;
+        dependency.save(&external)?;
+        let external_before = fs::read(&external)?;
+        let (modifier, _) =
+            crate::excel_route::production_modifier_with_edit_engine("S1-F01", "aspose-rust")?;
+        let mut prepared =
+            build_s1_formula_copy_edit_plan(&target, &template, &output, None, Some(&external))?;
+        assert_eq!(
+            prepared.execute_with_modifier(&modifier)?.engine,
+            EngineId::AsposeRust
+        );
+        validate_s1_formula_copy_candidate(&prepared, &output)?;
+        let workbook = read_workbook(&output)?;
+        let sheet = workbook.sheets.iter().find(|sheet| sheet.name == "外部维表")
+            .context("missing imported dependency worksheet")?;
+        assert!(sheet.values.contains_key("C4"));
+        assert!(!sheet.values.contains_key("A1"));
+        assert_eq!(fs::read(&external)?, external_before);
+        Ok(())
+    }
+
+    #[test]
+    fn aspose_rust_replaces_rule_sheet_without_moving_it() -> Result<()> {
+        let directory = S1FormulaCopyStagingDirectory::create(&std::env::temp_dir())?;
+        let target = directory.path().join("target.xlsx");
+        let template = directory.path().join("template.xlsx");
+        let output = directory.path().join("candidate.xlsx");
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet().set_name("检查表")?;
+        let rules = workbook.add_worksheet();
+        rules.set_name("审核规则")?;
+        rules.write_string(19, 0, "obsolete rule")?;
+        let tail = workbook.add_worksheet();
+        tail.set_name("后续工作表")?;
+        tail.write_formula(0, 0, "='审核规则'!A1")?;
+        workbook.save(&target)?;
+        write_structured_template_with_duplicate_ranges(&template);
+        let original = fs::read(&target)?;
+        let (modifier, _) =
+            crate::excel_route::production_modifier_with_edit_engine("S1-F01", "aspose-rust")?;
+        let mut prepared =
+            build_s1_formula_copy_edit_plan(&target, &template, &output, None, None)?;
+        assert_eq!(
+            prepared.execute_with_modifier(&modifier)?.engine,
+            EngineId::AsposeRust
+        );
+        assert!(prepared.edit_plan.operations.iter().any(|op| {
+            matches!(op, EditOperation::ReplaceSheetInPlace { name } if name == "审核规则")
+        }));
+        validate_s1_formula_copy_candidate(&prepared, &output)?;
+        let workbook = read_workbook(&output)?;
+        assert_eq!(
+            workbook.sheets.iter().map(|sheet| sheet.name.as_str()).collect::<Vec<_>>(),
+            ["检查表", "审核规则", "后续工作表"],
+        );
+        assert!(!workbook.sheets[1].values.contains_key("A20"));
+        let notes = excel_reader::read_ooxml_comments(&output)?;
+        assert_eq!(notes["审核规则"]["A1"].text, "规则表说明");
+        assert_eq!(fs::read(&target)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn s1_rejects_linked_templates_for_auto_and_explicit_aspose_rust() -> Result<()> {
+        let directory = S1FormulaCopyStagingDirectory::create(&std::env::temp_dir())?;
+        let target = directory.path().join("target.xlsx");
+        let template = directory.path().join("template.xlsx");
+        let output = directory.path().join("candidate.xlsx");
+        write_target(&target);
+        let target_before = fs::read(&target)?;
+        for formula in ["='[1]参照表'!A1", r"='D:\数据\[数据源.xlsx]参照表'!A1"] {
+            write_template_with_formula(&template, formula);
+            let template_before = fs::read(&template)?;
+            for selection in ["auto", "aspose-rust"] {
+                let (modifier, _) =
+                    crate::excel_route::production_modifier_with_edit_engine("S1-F01", selection)?;
+                let error =
+                    prepare_s1_formula_copy(&target, &template, &output, None, None, &modifier)
+                        .err()
+                        .context("expected the template external link to be rejected")?;
+                let message = error.to_string();
+                assert!(message.contains("公式模板含 Excel 工作簿外链"), "{error}");
+                assert!(
+                    message.contains("template.xlsx") && message.contains("改用本工作簿内的数据")
+                );
+                assert!(!output.exists());
+            }
+            assert_eq!(fs::read(&template)?, template_before);
+        }
+        assert_eq!(fs::read(&target)?, target_before);
+        Ok(())
+    }
+
+    #[test]
+    fn s1_external_link_error_identifies_the_workbook_to_fix() -> Result<()> {
+        let directory = S1FormulaCopyStagingDirectory::create(&std::env::temp_dir())?;
+        let target = directory.path().join("report.xlsx");
+        let template = directory.path().join("template.xlsx");
+        let dependency = directory.path().join("dependency.xlsx");
+        let output = directory.path().join("candidate.xlsx");
+        write_template_with_formula(&target, "='[1]参照表'!A1");
+        write_template(&template);
+        let error = build_s1_formula_copy_edit_plan(&target, &template, &output, None, None)
+            .expect_err("expected the report external link to be rejected");
+        assert!(error.to_string().contains("报送工作簿含 Excel 工作簿外链"));
+        assert!(error.to_string().contains("report.xlsx"));
+
+        write_target(&target);
+        write_template_with_formula(&template, "='外部维表'!C4");
+        let mut source = Workbook::new();
+        source
+            .add_worksheet()
+            .set_name("外部维表")?
+            .write_formula(3, 2, "='[1]参照表'!A1")?;
+        source.save(&dependency)?;
+        let error =
+            build_s1_formula_copy_edit_plan(&target, &template, &output, None, Some(&dependency))
+                .expect_err("expected the imported dependency external link to be rejected");
+        assert!(error
+            .to_string()
+            .contains("外部数据工作簿含 Excel 工作簿外链"));
+        assert!(error.to_string().contains("dependency.xlsx"));
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn aspose_rust_does_not_publish_a_partially_supported_s1_batch() -> Result<()> {
+        use excel_editor::{BackendAttemptOutcome, ExcelModifierErrorKind};
+
+        let directory = S1FormulaCopyStagingDirectory::create(&std::env::temp_dir())?;
+        let target = directory.path().join("target.xlsx");
+        let template = directory.path().join("template.xlsx");
+        let output = directory.path().join("candidate.xlsx");
+        write_target(&target);
+        write_template(&template);
+        add_comment(&target, "检查表", "A1", "Target Author", "keep original note");
+        add_comment(&template, "检查表", "A1", "Template Author", "incoming note");
+        let target_before = fs::read(&target)?;
+        let template_before = fs::read(&template)?;
+        let prepared = build_s1_formula_copy_edit_plan(&target, &template, &output, None, None)?;
+        let mut styled_import = prepared.edit_plan.operations[0].clone();
+        let EditOperation::ImportRange {
+            target_start,
+            style_mode,
+            ..
+        } = &mut styled_import
+        else {
+            panic!("the fixture must start with an import");
+        };
+        *target_start = "D5".to_owned();
+        *style_mode = RangeStyleMode::Full;
+
+        let (modifier, _) =
+            crate::excel_route::production_modifier_with_edit_engine("S1-F01", "aspose-rust")?;
+        for (operation, reason) in [
+            (styled_import, "style_mode"),
+            (
+                EditOperation::DeleteSheet {
+                    name: "外部数据".to_owned(),
+                },
+                "DeleteSheet",
+            ),
+        ] {
+            let mut plan = prepared.edit_plan.clone();
+            // Let the first import replace A1 in memory before the next operation refuses.
+            plan.operations.insert(1, operation);
+            let error = modifier.execute(&plan).expect_err(reason);
+            assert_eq!(
+                error.kind,
+                ExcelModifierErrorKind::AllBackendsRejectedBeforeWrite
+            );
+            assert_eq!(error.attempts.len(), 1, "{error}");
+            let attempt = &error.attempts[0];
+            assert_eq!(attempt.engine, EngineId::AsposeRust);
+            assert_eq!(attempt.outcome, BackendAttemptOutcome::RejectedBeforeWrite);
+            assert!(attempt.message.contains(reason), "{error}");
+            assert!(!output.exists());
+            assert_eq!(fs::read(&target)?, target_before);
+            assert_eq!(fs::read(&template)?, template_before);
+            assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires local S1 source/template paths; optional openpyxl test runtime"]
     fn real_s1_formula_copy_candidate_is_validated_before_recalculation() {
         let source = std::env::var_os("AUDIT_S1_COPY_REAL_SOURCE")
@@ -2395,7 +2754,7 @@ mod tests {
         } else {
             source.clone()
         };
-        let prepared = build_s1_formula_copy_edit_plan(
+        let mut prepared = build_s1_formula_copy_edit_plan(
             &editor_input,
             &template,
             &output,
@@ -2405,6 +2764,17 @@ mod tests {
         .expect("build real S1 formula-copy plan");
 
         match engine.as_str() {
+            "aspose-rust" => {
+                let (modifier, _) = crate::excel_route::production_modifier_with_edit_engine(
+                    "S1-F01",
+                    "aspose-rust",
+                )
+                .expect("construct Aspose Rust audit route");
+                let report = prepared
+                    .execute_with_modifier(&modifier)
+                    .expect("execute and validate Aspose Rust candidate");
+                assert_eq!(report.engine, EngineId::AsposeRust);
+            }
             "ooxml" => {
                 OoxmlImportBackend::new(crate::excel_route::ooxml_import_capability(
                     &std::env::consts::OS,

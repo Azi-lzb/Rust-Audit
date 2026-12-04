@@ -9,6 +9,7 @@ license.workspace = true
 windows-s1s2 = []
 
 [dependencies]
+aspose-rea-xlsx = { path = "../crates/aspose-rea-xlsx" }
 anyhow.workspace = true
 betteroffice-xlsx.workspace = true
 betteroffice-xlsx-calc.workspace = true

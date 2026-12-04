@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
@@ -2552,17 +2552,17 @@ function renderAdvanced(){
   const rowsRustEngines=[
     row('外部重算引擎（备用）','默认保持自动，与 betteroffice 回退策略配合：Windows 使用 Excel/WPS，Linux 使用可用的 LibreOffice。显式指定 Excel、WPS 或 LibreOffice 时会直接使用该外部引擎，覆盖 betteroffice 优先路径；不可用时明确报错。',
       '<select class="gen-select" id="setRustCalcEngine" onchange="setRustCalcEngine(this.value)">'+rustCalcOptions+'</select>'),
-    row('S1-F01 公式复制引擎','自动顺序：OOXML Patch → 可用的 openpyxl → Umya。可分别强制使用这三种引擎；自动模式会跳过无法导入 openpyxl 的运行环境。只有前一引擎在写入前明确拒绝时才尝试下一引擎；写后失败或输出校验失败会停止且不发布。此设置只影响 S1-F01，S2/S3 保持现有路径。',
+    row('S1-F01 公式复制引擎','自动顺序为 OOXML Patch → Aspose Rust → 可用的 openpyxl → Umya。发现 Excel 工作簿外链时会在编辑前提示调整相关文件。能力不匹配或写入前拒绝时才尝试下一引擎。写出失败或输出校验失败时停止发布。',
       '<select class="gen-select" id="setRustEditEngine" onchange="setRustEditEngine(this.value)">'+rustEditOptions+'</select>'),
   ].join('');
   const boEngine=String(s.boCalcEngine||'betteroffice');
   const boFallback=String(s.boCalcFallback||'auto');
   const rowsBoCalc=[
-    row('S1-F01 计算引擎','默认 betteroffice：内置公式重算，无需安装 Office 或 LibreOffice；不支持的公式按回退策略处理。也可直接选择 Windows Excel/WPS COM，或仅使用平台外部引擎。下方外部重算引擎建议保持自动。',
+    row('S1-F01 计算引擎','自动模式优先用 Aspose Rust，失败后尝试 BetterOffice，再按设置回退到平台引擎。',
       '<select class="gen-select" id="setBoCalcEngine" onchange="setBoCalcEngine(this.value)">'
-      +'<option value="betteroffice"'+(boEngine==='betteroffice'?' selected':'')+'>betteroffice（纯 Rust，推荐）</option>'
+      +'<option value="betteroffice"'+(boEngine==='betteroffice'?' selected':'')+'>Aspose Rust → BetterOffice（默认）</option>'
       +'<option value="com"'+(boEngine==='com'?' selected':'')+'>Excel/WPS COM（Windows 外部引擎）</option>'
-      +'<option value="off"'+(boEngine==='off'?' selected':'')+'>仅使用外部引擎（停用 betteroffice）</option>'
+      +'<option value="off"'+(boEngine==='off'?' selected':'')+'>仅使用外部引擎</option>'
       +'</select>'),
     row('校验计算预算上限','单次重算的公式格访问预算；留空或 0 = 默认 1000 万。预算耗尽时按回退策略处理。',
       '<input type="number" class="gen-select" id="setBoCalcMaxVisits" min="0" max="1000000000" step="1" value="'+esc(String(s.boCalcMaxVisits||0))+'" onchange="setBoCalcMaxVisits(this.value)" placeholder="0 = 默认 1000 万">'),

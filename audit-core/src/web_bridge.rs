@@ -3442,8 +3442,16 @@ fn execute_s1_f1_workflow(
 ) -> Result<S1F1WorkflowOutput> {
     let adapter_started = Instant::now();
     let session_initialization_started = Instant::now();
-    let recalculation_session = std::cell::RefCell::new(if cfg!(windows) {
-        Some(S1RecalculationSession::new_native(&request.calc_engine)?)
+    let use_aspose_rust = request.calc_engine == "aspose-rust";
+    let conditional_format_evaluator = crate::app_settings::AppSettings::load()
+        .conditional_format_evaluator()
+        .to_owned();
+    let display_probe_enabled = conditional_format_evaluator == "COM_DISPLAY";
+    let recalculation_session = std::cell::RefCell::new(if cfg!(windows)
+        && (!use_aspose_rust || display_probe_enabled)
+    {
+        let office_engine = if use_aspose_rust { "auto" } else { &request.calc_engine };
+        Some(S1RecalculationSession::new_native(office_engine)?)
     } else {
         None
     });
@@ -3474,7 +3482,8 @@ fn execute_s1_f1_workflow(
             let scan = match primary_scan.and_then(require_complete_com_display_scan) {
                 Ok(scan) => scan,
                 Err(primary_error)
-                    if retry_with_wps && matches!(request.calc_engine.as_str(), "auto" | "lo") =>
+                    if retry_with_wps
+                        && matches!(request.calc_engine.as_str(), "auto" | "lo" | "aspose-rust") =>
                 {
                     let wps_scan = {
                         let mut fallback = conditional_display_wps_fallback.borrow_mut();
@@ -3572,14 +3581,10 @@ fn execute_s1_f1_workflow(
     // 条件格式判定方式：PYTHON=纯 OOXML 规则求值（不启动 COM 显示扫描）；
     // COM_DISPLAY=显示扫描作为触发事实（Windows 渲染基线）。COM_EVALUATE
     // 未实现，任务开始前明确失败。
-    let conditional_format_evaluator = crate::app_settings::AppSettings::load()
-        .conditional_format_evaluator()
-        .to_owned();
     anyhow::ensure!(
         conditional_format_evaluator != "COM_EVALUATE",
         "条件格式判定方式「逐条公式求值」尚未在本产品实现；请在高级设置改用「规则求值（内置 Rust）」或 COM_DISPLAY"
     );
-    let display_probe_enabled = conditional_format_evaluator == "COM_DISPLAY";
     let mut display_probe_opt: Option<
         &mut dyn FnMut(
             &Path,
@@ -3595,7 +3600,11 @@ fn execute_s1_f1_workflow(
         accepted,
         None,
         |item, request, audit_copy, modifier| {
-            let outcome = if let Some(session) = recalculation_session.borrow_mut().as_mut() {
+            let outcome = if let Some(session) = recalculation_session
+                .borrow_mut()
+                .as_mut()
+                .filter(|_| !use_aspose_rust)
+            {
                 execute_s1_formula_copy_with_manual_recovery_session(
                     &item.source,
                     &item.template,
@@ -8104,6 +8113,7 @@ fn s1_f1_technical_path(request: &S1F1PreflightRequest, output: &S1F1WorkflowOut
         "auto" => "OOXML 直改 → openpyxl（可用时）→ Umya",
         "ooxml" => "OOXML 直改（后端不支持时拒绝，不回退）",
         "openpyxl" => "openpyxl worker",
+        "aspose-rust" => "Aspose Rust",
         "umya" => "Umya",
         other => other,
     };
@@ -10206,7 +10216,7 @@ mod tests {
             .filter_map(|option| option["value"].as_str())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        assert_eq!(engine_options, ["auto", "ooxml", "openpyxl", "umya"]);
+        assert_eq!(engine_options, ["auto", "ooxml", "openpyxl", "umya", "aspose-rust"]);
         let invalid = dispatch_api(
             &state,
             "update",
@@ -10214,9 +10224,9 @@ mod tests {
         )
         .expect_err("unknown calc engine must be rejected");
         assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
-        assert!(invalid.message.contains("auto、excel、wps 或 libreoffice"));
+        assert!(invalid.message.contains("auto、excel、wps、libreoffice 或 aspose-rust"));
 
-        for engine in ["auto", "ooxml", "umya"] {
+        for engine in ["auto", "ooxml", "umya", "aspose-rust"] {
             let updated = dispatch_api(
                 &state,
                 "update",

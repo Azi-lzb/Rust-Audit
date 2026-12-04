@@ -5,8 +5,8 @@
 //!   S1-F01 formula recalculation. `auto` keeps the platform default order,
 //!   `excel`/`wps` force a native COM application on Windows. LibreOffice is
 //!   called directly on Windows and through the existing sidecar on Linux.
-//! - 修改引擎 (`edit_engine`): S1-F01 defaults to OOXML Patch, then the
-//!   available isolated openpyxl worker, then Umya. Explicit choices force one
+//! - 修改引擎 (`edit_engine`): S1-F01 defaults to OOXML Patch, Aspose Rust,
+//!   the available isolated openpyxl worker, then Umya. Explicit choices force one
 //!   backend. S2/S3 keep their existing routes. Every output is validated.
 //!
 //! Settings are stored as JSON under the same state base directory the S1
@@ -24,8 +24,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 #[cfg(test)]
 pub(crate) static AUDIT_STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub const CALC_ENGINE_VALUES: [&str; 4] = ["auto", "excel", "wps", "libreoffice"];
-pub const EDIT_ENGINE_VALUES: [&str; 4] = ["auto", "ooxml", "openpyxl", "umya"];
+pub const CALC_ENGINE_VALUES: [&str; 5] = ["auto", "excel", "wps", "libreoffice", "aspose-rust"];
+pub const EDIT_ENGINE_VALUES: [&str; 5] = ["auto", "ooxml", "openpyxl", "umya", "aspose-rust"];
 pub const S1_CONDITIONAL_FORMAT_SOURCE_VALUES: [&str; 2] = ["source", "audit_copy"];
 /// 条件格式判定方式：PYTHON=由内置 Rust 求值器读 OOXML 规则判定（默认；
 /// 值名沿用旧 Python 实现的枚举，仅为兼容已保存设置，界面上显示为
@@ -37,21 +37,26 @@ pub const CONDITIONAL_FORMAT_EVALUATOR_VALUES: [&str; 3] =
 /// 大集中核对差异容差默认值（元）：100 元 = 0.01 万元，旧 Audit 同口径。
 pub const CENTRAL_DIFF_TOLERANCE_DEFAULT_YUAN: f64 = 100.0;
 
-pub const CALC_ENGINE_LABELS: [(&str, &str); 4] = [
+pub const CALC_ENGINE_LABELS: [(&str, &str); 5] = [
     (
         "auto",
-        "自动（Windows=Excel COM，无 Excel 时尝试 WPS；Linux=LibreOffice）",
+        "自动（Aspose Rust → BetterOffice → 平台引擎）",
     ),
     ("excel", "强制 Microsoft Excel（COM）"),
     ("wps", "强制 WPS 表格（COM）"),
     ("libreoffice", "强制 LibreOffice 无头"),
+    ("aspose-rust", "Aspose Rust"),
 ];
 
-pub const EDIT_ENGINE_LABELS: [(&str, &str); 4] = [
-    ("auto", "自动：S1-F01 OOXML → 可用的 openpyxl → Umya"),
+pub const EDIT_ENGINE_LABELS: [(&str, &str); 5] = [
+    (
+        "auto",
+        "自动：S1-F01 OOXML → Aspose Rust → 可用的 openpyxl → Umya",
+    ),
     ("ooxml", "仅 OOXML Patch（仅 S1-F01）"),
     ("openpyxl", "仅 openpyxl worker（仅 S1-F01，输出仍校验）"),
     ("umya", "仅 Umya（仅 S1-F01）"),
+    ("aspose-rust", "Aspose Rust（S1-F01 导入试验）"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,6 +66,8 @@ pub enum CalcEngine {
     Excel,
     Wps,
     LibreOffice,
+    #[serde(rename = "aspose-rust", alias = "aspose-rea")]
+    AsposeRust,
 }
 
 impl CalcEngine {
@@ -70,6 +77,7 @@ impl CalcEngine {
             Self::Excel => "excel",
             Self::Wps => "wps",
             Self::LibreOffice => "libreoffice",
+            Self::AsposeRust => "aspose-rust",
         }
     }
 
@@ -88,6 +96,7 @@ impl CalcEngine {
             Self::Excel => "excel",
             Self::Wps => "wps",
             Self::LibreOffice => "lo",
+            Self::AsposeRust => self.as_str(),
         }
     }
 
@@ -97,7 +106,8 @@ impl CalcEngine {
             "excel" => Ok(Self::Excel),
             "wps" => Ok(Self::Wps),
             "libreoffice" => Ok(Self::LibreOffice),
-            other => anyhow::bail!("计算引擎必须是 auto、excel、wps 或 libreoffice：{other}"),
+            "aspose-rust" | "aspose-rea" => Ok(Self::AsposeRust),
+            other => anyhow::bail!("计算引擎必须是 auto、excel、wps、libreoffice 或 aspose-rust：{other}"),
         }
     }
 }
@@ -111,6 +121,8 @@ pub enum EditEngine {
     Auto,
     Ooxml,
     Openpyxl,
+    #[serde(rename = "aspose-rust")]
+    AsposeRust,
     /// The explicit Umya option is serialized distinctly so old `umya`
     /// settings can retain their former automatic behavior.
     #[serde(rename = "umya_only")]
@@ -123,6 +135,7 @@ impl EditEngine {
             Self::Auto => "auto",
             Self::Ooxml => "ooxml",
             Self::Openpyxl => "openpyxl",
+            Self::AsposeRust => "aspose-rust",
             Self::UmYa => "umya",
         }
     }
@@ -140,8 +153,9 @@ impl EditEngine {
             "auto" => Ok(Self::Auto),
             "ooxml" => Ok(Self::Ooxml),
             "openpyxl" => Ok(Self::Openpyxl),
+            "aspose-rust" => Ok(Self::AsposeRust),
             "umya" => Ok(Self::UmYa),
-            other => anyhow::bail!("修改引擎必须是 auto、ooxml、openpyxl 或 umya：{other}"),
+            other => anyhow::bail!("修改引擎必须是 auto、ooxml、openpyxl、umya 或 aspose-rust：{other}"),
         }
     }
 }
@@ -988,11 +1002,20 @@ mod tests {
     }
 
     #[test]
+    fn aspose_rust_calculation_setting_accepts_legacy_value() {
+        let engine: CalcEngine = serde_json::from_str(r#""aspose-rea""#).unwrap();
+        assert_eq!(engine, CalcEngine::AsposeRust);
+        assert_eq!(engine.sidecar_engine(), "aspose-rust");
+        assert_eq!(serde_json::to_string(&engine).unwrap(), r#""aspose-rust""#);
+        assert_eq!(CalcEngine::parse("aspose-rust").unwrap(), engine);
+    }
+
+    #[test]
     fn parse_rejects_unknown_values_with_named_reason() {
         assert!(CalcEngine::parse("pywin32").is_err());
         assert!(EditEngine::parse("com").is_err());
         let error = CalcEngine::parse("bogus").unwrap_err().to_string();
-        assert!(error.contains("auto、excel、wps 或 libreoffice"));
+        assert!(error.contains("auto、excel、wps、libreoffice 或 aspose-rust"));
     }
 
     #[test]
@@ -1050,7 +1073,7 @@ mod tests {
 
     #[test]
     fn every_edit_engine_choice_is_exposed_and_has_a_stable_label() {
-        assert_eq!(EDIT_ENGINE_VALUES, ["auto", "ooxml", "openpyxl", "umya"]);
+        assert_eq!(EDIT_ENGINE_VALUES, ["auto", "ooxml", "openpyxl", "umya", "aspose-rust"]);
         for value in EDIT_ENGINE_VALUES {
             let parsed = EditEngine::parse(value).expect("listed engine choice parses");
             assert_eq!(parsed.as_str(), value);

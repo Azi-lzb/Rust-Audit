@@ -241,6 +241,18 @@ fn workbook_part_from_zip(zip: &mut ZipArchive<fs::File>) -> Result<String> {
     Ok(normalize_part("", target))
 }
 
+/// Check workbook relationships without editing the workbook or opening links.
+pub fn has_workbook_calculation_chain(source: impl AsRef<Path>) -> Result<bool> {
+    let mut archive = ZipArchive::new(fs::File::open(source)?)?;
+    let workbook = workbook_part_from_zip(&mut archive)?;
+    let relationships = read_zip_part(&mut archive, &relationships_part(&workbook))?;
+    let document = Document::parse(std::str::from_utf8(&relationships)?)?;
+    Ok(document.root_element().children().any(|node| {
+        node.has_tag_name((PACKAGE_REL_NS, "Relationship"))
+            && node.attribute("Type").is_some_and(|kind| kind.ends_with("/calcChain"))
+    }))
+}
+
 fn patch_calc_pr_xml(xml: &[u8], requested: WorkbookCalculationProperties) -> Result<Vec<u8>> {
     let document = Document::parse(std::str::from_utf8(xml)?)?;
     let root = document.root_element();

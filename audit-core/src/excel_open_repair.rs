@@ -412,7 +412,7 @@ fn normalize_shared_formula_refs(xml: &str, fixed: &mut usize) -> String {
 fn repair_part_bytes(
     data: &[u8],
     special: &[String],
-    local_sheet_names: &[String],
+    local_sheet_names: Option<&[String]>,
     quoted: &mut usize,
     external_ref_fixed: &mut usize,
     pane_fixed: &mut usize,
@@ -424,34 +424,30 @@ fn repair_part_bytes(
     let mut current = text.to_owned();
     // 第三类缺陷：导入外部表后公式残留 `[N]表名!` 外部工作簿引用前缀，
     // 目标表已在本地 → 剥离 `[N]` 改为本地引用（悬空外链使 Excel 拒开）。
-    if !local_sheet_names.is_empty() {
+    if let Some(local_sheet_names) = local_sheet_names.filter(|names| !names.is_empty()) {
         let replaced = strip_external_refs(&current, local_sheet_names, external_ref_fixed);
         current = replaced;
     }
     if !special.is_empty() {
-        let replaced = F_RE.replace_all(&current, |caps: &Captures| {
-            let (segment, count) = quote_bare_refs(&caps[2], special);
+        let mut quote_refs = |caps: &Captures| {
+            let formula = &caps[2];
+            if local_sheet_names.is_none()
+                && (has_any_external_ref(formula)
+                    || formula.to_ascii_uppercase().contains("INDIRECT"))
+            {
+                return caps[0].to_owned();
+            }
+            let (changed, count) = quote_bare_refs(formula, special);
             *quoted += count;
-            format!("{}{}{}", &caps[1], segment, &caps[3])
-        });
+            format!("{}{}{}", &caps[1], changed, &caps[3])
+        };
+        let replaced = F_RE.replace_all(&current, &mut quote_refs);
         current = replaced.into_owned();
-        let replaced = FORMULA_RE.replace_all(&current, |caps: &Captures| {
-            let (segment, count) = quote_bare_refs(&caps[2], special);
-            *quoted += count;
-            format!("{}{}{}", &caps[1], segment, &caps[3])
-        });
+        let replaced = FORMULA_RE.replace_all(&current, &mut quote_refs);
         current = replaced.into_owned();
-        let replaced = CHART_F_RE.replace_all(&current, |caps: &Captures| {
-            let (segment, count) = quote_bare_refs(&caps[2], special);
-            *quoted += count;
-            format!("{}{}{}", &caps[1], segment, &caps[3])
-        });
+        let replaced = CHART_F_RE.replace_all(&current, &mut quote_refs);
         current = replaced.into_owned();
-        let replaced = DEFINED_RE.replace_all(&current, |caps: &Captures| {
-            let (segment, count) = quote_bare_refs(&caps[2], special);
-            *quoted += count;
-            format!("{}{}{}", &caps[1], segment, &caps[3])
-        });
+        let replaced = DEFINED_RE.replace_all(&current, &mut quote_refs);
         current = replaced.into_owned();
     }
     let replaced =
@@ -476,7 +472,7 @@ fn repair_part_bytes(
 fn needs_repair(
     archive: &mut ZipArchive<fs::File>,
     special: &[String],
-    local_sheet_names: &[String],
+    repair_external_links: bool,
 ) -> Result<bool> {
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -491,7 +487,7 @@ fn needs_repair(
         if has_bare_ref(&text, special) {
             return Ok(true);
         }
-        if has_any_external_ref(&text) {
+        if repair_external_links && has_any_external_ref(&text) {
             return Ok(true);
         }
         if entry.name().starts_with("xl/worksheets/")
@@ -519,8 +515,17 @@ fn needs_repair(
 /// 只处理 OOXML（ZIP 容器）工作簿；其余格式原样跳过。任何异常都返回
 /// `changed=false` 且保持文件原样（先写临时文件再原子替换）。
 pub fn repair_audit_copy_for_excel(path: &Path) -> ExcelOpenRepairReport {
+    repair_audit_copy(path, true)
+}
+
+/// Normalize the S1 copy for recalculation while preserving its external links.
+pub(crate) fn repair_s1_copy_for_recalculation(path: &Path) -> ExcelOpenRepairReport {
+    repair_audit_copy(path, false)
+}
+
+fn repair_audit_copy(path: &Path, repair_external_links: bool) -> ExcelOpenRepairReport {
     let mut report = ExcelOpenRepairReport::default();
-    let outcome = repair_audit_copy_inner(path, &mut report);
+    let outcome = repair_audit_copy_inner(path, &mut report, repair_external_links);
     if let Err(error) = outcome {
         report.changed = false;
         report.reason = format!("{error:#}");
@@ -528,7 +533,11 @@ pub fn repair_audit_copy_for_excel(path: &Path) -> ExcelOpenRepairReport {
     report
 }
 
-fn repair_audit_copy_inner(path: &Path, report: &mut ExcelOpenRepairReport) -> Result<()> {
+fn repair_audit_copy_inner(
+    path: &Path,
+    report: &mut ExcelOpenRepairReport,
+    repair_external_links: bool,
+) -> Result<()> {
     let temporary = excel_repair_temporary_path(path);
     let result = (|| -> Result<()> {
         let file =
@@ -548,8 +557,10 @@ fn repair_audit_copy_inner(path: &Path, report: &mut ExcelOpenRepairReport) -> R
             return Ok(());
         }
         let special = special_sheet_names(&mut archive)?;
-        let local_sheet_names = all_local_sheet_names(&mut archive)?;
-        if !needs_repair(&mut archive, &special, &local_sheet_names)? {
+        let local_sheet_names = repair_external_links
+            .then(|| all_local_sheet_names(&mut archive))
+            .transpose()?;
+        if !needs_repair(&mut archive, &special, repair_external_links)? {
             report.reason = "未发现需要修复的内容".to_owned();
             return Ok(());
         }
@@ -561,8 +572,11 @@ fn repair_audit_copy_inner(path: &Path, report: &mut ExcelOpenRepairReport) -> R
         // 预扫描：在不写出的情况下模拟剥离，确定剥离后是否仍有任何外部引用
         // 残留（索引式或路径式）。必须先于写出完成，否则 workbook.xml 可能
         // 先于工作表被写出，导致外链声明残留。检测与剥离同源。
-        let mut residual_external_ref = false;
+        let mut residual_external_ref = !repair_external_links;
         for index in 0..archive.len() {
+            if residual_external_ref {
+                break;
+            }
             let mut entry = archive.by_index(index)?;
             if !part_is_repairable(entry.name()) {
                 continue;
@@ -575,7 +589,7 @@ fn repair_audit_copy_inner(path: &Path, report: &mut ExcelOpenRepairReport) -> R
             let stripped = repair_part_bytes(
                 &probe,
                 &special,
-                &local_sheet_names,
+                local_sheet_names.as_deref(),
                 &mut 0,
                 &mut scratch_total,
                 &mut 0,
@@ -611,7 +625,7 @@ fn repair_audit_copy_inner(path: &Path, report: &mut ExcelOpenRepairReport) -> R
                 let repaired = repair_part_bytes(
                     &data,
                     &special,
-                    &local_sheet_names,
+                    local_sheet_names.as_deref(),
                     &mut report.quoted,
                     &mut report.external_ref_fixed,
                     &mut report.pane_fixed,
@@ -776,6 +790,49 @@ mod tests {
 
     const SHEET: &str = "个人贷款发生额信息（隐藏发放）";
     const PLAIN_SHEET: &str = "存量个人贷款信息";
+
+    #[test]
+    fn s1_recalculation_keeps_external_links_and_indirect_text_during_pane_repair() {
+        let directory = temp_directory("s1_preserve_links");
+        let path = directory.join("copy.xlsx");
+        let workbook = workbook_xml(&[SHEET]).replace(
+            "</sheets>",
+            r#"</sheets><externalReferences><externalReference r:id="rIdLink"/></externalReferences>"#,
+        );
+        let direct = format!("'[1]{SHEET}'!A1");
+        let dynamic = format!(r#"INDIRECT("{SHEET}!"&amp;ADDRESS(1,1))"#);
+        let worksheet = format!(
+            r#"<worksheet><sheetViews><sheetView><pane ySplit="6" topLeftCell="C6" state="frozen"/></sheetView></sheetViews><sheetData><row r="1"><c r="A1"><f>{direct}</f></c><c r="B1"><f>{dynamic}</f></c></row></sheetData></worksheet>"#,
+        );
+        let related_parts = [
+            ("xl/workbook.xml", workbook.as_str()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/></Relationships>"#,
+            ),
+            (
+                "[Content_Types].xml",
+                r#"<Types><Override PartName="/xl/externalLinks/externalLink1.xml"/></Types>"#,
+            ),
+            ("xl/externalLinks/externalLink1.xml", "<externalLink/>"),
+        ];
+        let mut parts = related_parts.to_vec();
+        parts.push(("xl/worksheets/sheet1.xml", &worksheet));
+        write_workbook(&path, &parts);
+
+        let report = repair_s1_copy_for_recalculation(&path);
+        assert!(report.changed, "{report:?}");
+        assert_eq!(report.pane_fixed, 1);
+        assert_eq!(report.external_ref_fixed, 0);
+        assert_eq!(report.external_link_parts_removed, 0);
+        for (part, original) in related_parts {
+            assert_eq!(read_part(&path, part), original);
+        }
+        let updated = read_part(&path, "xl/worksheets/sheet1.xml");
+        assert!(updated.contains(&format!("<f>{direct}</f>")));
+        assert!(updated.contains(&format!("<f>{dynamic}</f>")));
+        let _ = fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn quotes_bare_fullwidth_sheet_references_everywhere() {

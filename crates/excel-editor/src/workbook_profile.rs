@@ -2,11 +2,31 @@
 
 use crate::{WorkbookFeature, WorkbookFormat, WorkbookProfile};
 use anyhow::{Context, Result};
+use regex::Regex;
 use roxmltree::Document;
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path, sync::LazyLock};
 use zip::ZipArchive;
 
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+fn contains_external_formula_reference(formula: &str) -> bool {
+    static QUALIFIER_OR_STRING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)
+            "(?:[^"]|"")*"
+            |
+            '(?:[^']|'')*\[(?:[^\[\]']|'')+\](?:[^']|'')*'!
+            |
+            \[[^\[\]]+\][\p{L}\p{N}_.:]*!
+            "#,
+        )
+        .expect("valid external-reference inventory pattern")
+    });
+    formula.contains('[')
+        && QUALIFIER_OR_STRING
+            .find_iter(formula)
+            .any(|token| !token.as_str().starts_with('"'))
+}
 
 /// Inspect the OOXML parts and worksheet structures that affect edit routing.
 /// Unknown package parts set `inventory_complete` to false so the caller cannot
@@ -72,12 +92,15 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
                 .read_to_string(&mut xml)
                 .context("read workbook.xml")?;
             let document = Document::parse(&xml).context("parse workbook.xml")?;
-            if document.descendants().any(|node| {
-                node.is_element()
-                    && node.tag_name().name() == "definedNames"
-                    && node.tag_name().namespace() == Some(MAIN_NS)
-            }) {
-                features.insert(WorkbookFeature::DefinedNames);
+            for node in document.descendants() {
+                if node.has_tag_name((MAIN_NS, "definedNames")) {
+                    features.insert(WorkbookFeature::DefinedNames);
+                } else if node.has_tag_name((MAIN_NS, "externalReference"))
+                    || (node.has_tag_name((MAIN_NS, "definedName"))
+                        && node.text().is_some_and(contains_external_formula_reference))
+                {
+                    features.insert(WorkbookFeature::ExternalLinks);
+                }
             }
         }
 
@@ -118,6 +141,11 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
                     }
                     "f" => {
                         features.insert(WorkbookFeature::Formulas);
+                        if !features.contains(&WorkbookFeature::ExternalLinks)
+                            && node.text().is_some_and(contains_external_formula_reference)
+                        {
+                            features.insert(WorkbookFeature::ExternalLinks);
+                        }
                     }
                     _ => {}
                 }
@@ -154,6 +182,12 @@ fn known_part(name: &str) -> bool {
         || name.starts_with("xl/theme/")
         || name.starts_with("xl/worksheets/")
         || name.starts_with("xl/comments")
+        || name
+            .strip_prefix("xl/externallinks/externallink")
+            .and_then(|suffix| suffix.strip_suffix(".xml"))
+            .is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
         // openpyxl names legacy comment VML drawings `commentsDrawingN.vml`;
         // the VML marker is not necessarily the first segment after drawings/.
         || (name.starts_with("xl/drawings/") && name.ends_with(".vml"))
@@ -163,7 +197,7 @@ fn known_part(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect_xlsx_profile, known_part};
+    use super::{contains_external_formula_reference, inspect_xlsx_profile, known_part};
     use crate::WorkbookFeature;
     use std::{fs, io};
     use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -171,6 +205,16 @@ mod tests {
     #[test]
     fn recognizes_openpyxl_legacy_comment_vml_part_name() {
         assert!(known_part("xl/drawings/commentsDrawing1.vml"));
+    }
+
+    #[test]
+    fn distinguishes_external_qualifiers_from_strings_and_table_references() {
+        for formula in ["'[1]参照表'!A1", "[1]参照表!A1", "'C:\\[Data.xlsx]Data'!A1"] {
+            assert!(contains_external_formula_reference(formula), "{formula}");
+        }
+        for formula in [r#""[1]参照表!A1""#, "SUM(Table[Amount],'参照表'!A1)"] {
+            assert!(!contains_external_formula_reference(formula), "{formula}");
+        }
     }
 
     #[test]

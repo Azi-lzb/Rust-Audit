@@ -1,0 +1,7 @@
+时间 2026-12-04 16:20。执行者 Codex。Rust-Audit 仓库 C:/Users/AZI/Desktop/VibeCode/Rust-Audit，main，修改前后 HEAD abe6c91。保留现有未提交改动。
+
+S1-F01 自动修改使用 OOXML、Aspose Rust、可用的 openpyxl、Umya。文件能力不符或后端在写前拒绝时尝试下一引擎。写出失败或输出校验失败时停止。Aspose Rust 使用独立编辑计划，审核规则表原位替换保留工作表身份，并按实际执行计划校验。
+检查报送工作簿、模板和实际导入的依赖工作簿。发现 Excel 外链对象或外部公式引用时仅尝试 Aspose Rust。保留已有链接身份校验，目标缺少对应外链索引时拒绝。无需迁移设置或 VBA。
+
+修改 audit-core/src/excel_route.rs、s1_formula_copy.rs、app_settings.rs、audit-core/frontend/web/index.html、crates/excel-editor/src/plan.rs、workbook_profile.rs、DEVELOPMENT_GOAL.md。无文件删除。回滚时仅撤销本记录所列路由、计划和外链检查的改动。
+组件版本 Audit 核心和 Excel 编辑组件仍为 0.1.0。本次未编译、执行测试或打包，未提交。回归覆盖自动顺序、按引擎计划校验及模板的悬空外链写前拒绝。

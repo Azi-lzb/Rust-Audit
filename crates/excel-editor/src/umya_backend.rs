@@ -2486,6 +2486,9 @@ fn assert_filter_database_matches_plan(
 
 fn apply_operation(workbook: &mut crate::Workbook, operation: &EditOperation) -> Result<()> {
     match operation {
+        EditOperation::ReplaceSheetInPlace { .. } => {
+            bail!("Umya does not support in-place worksheet replacement");
+        }
         EditOperation::SetCellValue { sheet, cell, value } => {
             let target = workbook
                 .get_sheet_by_name_mut(sheet)

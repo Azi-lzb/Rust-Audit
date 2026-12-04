@@ -169,7 +169,7 @@ pub fn ooxml_import_capability(platform: &str) -> BackendCapability {
 }
 
 /// Builds the production Excel modifier for the current platform. S1-F01 uses
-/// the configured default order (OOXML, available openpyxl, Umya); other
+/// the configured default order (OOXML, Aspose Rust, available openpyxl, Umya); other
 /// features retain the existing OOXML/Umya route.
 pub fn production_modifier(
     feature: &str,
@@ -208,6 +208,116 @@ fn production_modifier_generic(
     Ok((modifier, capability))
 }
 
+pub(crate) struct AsposeReaTextEditor(pub(crate) BackendCapability);
+
+impl EditBackend for AsposeReaTextEditor {
+    fn capability(&self) -> &BackendCapability {
+        &self.0
+    }
+
+    fn apply(
+        &self,
+        plan: &excel_editor::ExcelEditPlan,
+    ) -> Result<(), excel_editor::BackendFailure> {
+        use aspose_rea_xlsx::xlsx_range_import::{
+            import_range_with_references, set_workbook_calculation_properties,
+            ImportRangeOptions, ImportRangeReferenceOptions, ImportRangeRequest, ImportStyleMode,
+            WorkbookCalculationProperties,
+        };
+        use aspose_rea_xlsx::xlsx_sheet_edit::{create_sheet, replace_sheet_in_place};
+        use excel_editor::{BackendFailure, CellValue, EditOperation, RangeStyleMode};
+
+        let reject = |error: anyhow::Error| {
+            BackendFailure::unsupported_before_write(format!("Aspose Rust: {error:#}"))
+        };
+        let mut editor = aspose_rea_xlsx::XlsxEditor::open(&plan.input).map_err(reject)?;
+        let mut sources = std::collections::BTreeMap::new();
+        let mut new_sheets = BTreeSet::new();
+        let mut staged_worksheets = BTreeSet::new();
+        for operation in &plan.operations {
+            match operation {
+                EditOperation::CreateSheet { name } => {
+                    create_sheet(&mut editor, name).map_err(|error| reject(error.into()))?;
+                    new_sheets.insert(name.as_str());
+                }
+                EditOperation::ReplaceSheetInPlace { name } => {
+                    replace_sheet_in_place(&mut editor, name).map_err(|error| reject(error.into()))?;
+                }
+                EditOperation::SetCellValue { sheet, cell, value: CellValue::Text(text) } => {
+                    editor
+                        .set_cell_value(sheet, cell, aspose_rea_xlsx::CellValue::Text(text.clone()))
+                        .map_err(reject)?;
+                }
+                EditOperation::ImportRange {
+                    source_workbook, source_sheet, source_range, target_sheet, target_start,
+                    copy_values, copy_formulas, style_mode, copy_comments, copy_merges,
+                    copy_row_heights, copy_column_widths, copy_row_hidden, copy_column_hidden,
+                    copy_outline_levels, copy_all_row_dimensions, copy_all_column_dimensions,
+                    materialize_blank_cells, hide_zero,
+                } => {
+                    let source = match sources.entry(source_workbook) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                            aspose_rea_xlsx::XlsxEditor::open(source_workbook).map_err(reject)?,
+                        ),
+                    };
+                    let staged = staged_worksheets.iter().copied().collect::<Vec<_>>();
+                    import_range_with_references(source, &mut editor, ImportRangeRequest {
+                        source_sheet, source_range, target_sheet, target_start,
+                        options: ImportRangeOptions {
+                            copy_values: *copy_values,
+                            copy_formulas: *copy_formulas,
+                            style_mode: match style_mode {
+                                RangeStyleMode::None => ImportStyleMode::None,
+                                RangeStyleMode::Basic => ImportStyleMode::Basic,
+                                RangeStyleMode::Full => ImportStyleMode::Full,
+                            },
+                            copy_comments: *copy_comments,
+                            copy_merges: *copy_merges,
+                            copy_row_heights: *copy_row_heights,
+                            copy_column_widths: *copy_column_widths,
+                            copy_row_hidden: *copy_row_hidden,
+                            copy_column_hidden: *copy_column_hidden,
+                            copy_outline_levels: *copy_outline_levels,
+                            copy_all_row_dimensions: *copy_all_row_dimensions,
+                            copy_all_column_dimensions: *copy_all_column_dimensions,
+                            materialize_blank_cells: *materialize_blank_cells,
+                            hide_zero: *hide_zero,
+                            ..ImportRangeOptions::default()
+                        },
+                    }, ImportRangeReferenceOptions {
+                        staged_worksheets: if *copy_formulas { &staged } else { &[] },
+                        external_links: None,
+                    }).map_err(|error| reject(error.into()))?;
+                    if new_sheets.contains(target_sheet.as_str()) {
+                        staged_worksheets.insert(target_sheet.as_str());
+                    }
+                }
+                EditOperation::SetWorkbookCalculationProperties { full_calc_on_load, force_full_calc } => {
+                    set_workbook_calculation_properties(&mut editor, WorkbookCalculationProperties {
+                        full_calc_on_load: *full_calc_on_load,
+                        force_full_calc: *force_full_calc,
+                    }).map_err(|error| reject(error.into()))?;
+                }
+                _ => return Err(BackendFailure::unsupported_before_write(
+                    format!("Aspose Rust does not support {:?}", operation.kind()),
+                )),
+            }
+        }
+        // ExcelModifier reserves an empty private candidate before calling apply.
+        let candidate = std::fs::symlink_metadata(&plan.output)
+            .map_err(|error| BackendFailure::failed(format!("Aspose Rust: {error}")))?;
+        if !candidate.is_file() || candidate.len() != 0 {
+            return Err(BackendFailure::failed(
+                "Aspose Rust requires an empty reserved candidate file",
+            ));
+        }
+        editor
+            .save(&plan.output)
+            .map_err(|error| BackendFailure::failed(format!("Aspose Rust: {error:#}")))
+    }
+}
+
 /// S3-F05 financial-form routing. The edit batch needs DeleteColumn /
 /// SetCellNumberFormat / SetRowHidden / SetSheetVisibility, which Umya rejects
 /// (defined-name guard). Order: openpyxl worker (its `delete_cols` handles
@@ -223,7 +333,7 @@ fn s3_f05_modifier(
     match selection {
         // 用户确认（2026-11-08）：auto 时 **OOXML 优先**（ZIP 级直改最快），
         // openpyxl worker 作为备选；两种后端都在写前拒绝不支持的批次。
-        "auto" | "" => {
+        "auto" | "" | "aspose-rust" => {
             backends.push(Arc::new(OoxmlImportBackend::new(ooxml_import_capability(
                 &platform,
             ))?));
@@ -291,11 +401,24 @@ pub fn fast_roundtrip_via_openpyxl(
     Ok(())
 }
 
-/// S1-F01 backend choices. Auto orders candidates OOXML → openpyxl (only when
-/// its interpreter, worker and module are available) → Umya. An automatic
-/// fallback occurs only after an earlier backend explicitly rejects the batch
-/// before writing; backend failures after writing or failed validation stop
-/// the run. Each attempt still starts from an untouched input copy.
+fn s1_f01_aspose_backend(platform: &str) -> Arc<dyn EditBackend> {
+    Arc::new(AsposeReaTextEditor(BackendCapability {
+        engine: EngineId::AsposeRust,
+        operations: [
+            EditOperationKind::CreateSheet,
+            EditOperationKind::ReplaceSheetInPlace,
+            EditOperationKind::ImportRange,
+            EditOperationKind::SetWorkbookCalculationProperties,
+        ]
+        .into_iter()
+        .collect(),
+        ..ooxml_import_capability(platform)
+    }))
+}
+
+/// Auto tries OOXML, Aspose Rust, available openpyxl, then Umya. Each attempt
+/// starts from the original. Errors after writing and failed validation stop
+/// the route.
 fn s1_f01_modifier(
     feature: &str,
     selection: &str,
@@ -315,6 +438,8 @@ fn s1_f01_modifier(
                 &platform,
             ))?));
             unverified.push(EngineId::OoxmlPatch);
+            backends.push(s1_f01_aspose_backend(&platform));
+            unverified.push(EngineId::AsposeRust);
             if crate::app_settings::openpyxl_selection_status().0 {
                 backends.push(s1_f01_openpyxl_backend(&platform, feature)?);
                 unverified.push(EngineId::OpenpyxlWorker);
@@ -330,6 +455,10 @@ fn s1_f01_modifier(
         "openpyxl" => {
             backends.push(s1_f01_openpyxl_backend(&platform, feature)?);
             unverified.push(EngineId::OpenpyxlWorker);
+        }
+        "aspose-rust" => {
+            backends.push(s1_f01_aspose_backend(&platform));
+            unverified.push(EngineId::AsposeRust);
         }
         "umya" => backends.push(Arc::new(UmyaXlsxBackend::new(umya_capability.clone())?)),
         other => anyhow::bail!("未知 S1-F01 修改引擎：{other}"),
@@ -632,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn s1_f01_auto_route_orders_ooxml_openpyxl_umya() {
+    fn s1_f01_auto_route_orders_ooxml_aspose_openpyxl_umya() {
         let (modifier, capability) = production_modifier_with_edit_engine("S1-F01", "auto")
             .expect("construct S1-F01 automatic edit route");
         assert_eq!(
@@ -640,15 +769,11 @@ mod tests {
             Some(EngineId::UmyaSpreadsheet)
         );
         let decisions = modifier.route(&minimal_s1_f01_plan());
-        let expected = if crate::app_settings::openpyxl_selection_status().0 {
-            vec![
-                EngineId::OoxmlPatch,
-                EngineId::OpenpyxlWorker,
-                EngineId::UmyaSpreadsheet,
-            ]
-        } else {
-            vec![EngineId::OoxmlPatch, EngineId::UmyaSpreadsheet]
-        };
+        let mut expected = vec![EngineId::OoxmlPatch, EngineId::AsposeRust];
+        if crate::app_settings::openpyxl_selection_status().0 {
+            expected.push(EngineId::OpenpyxlWorker);
+        }
+        expected.push(EngineId::UmyaSpreadsheet);
         assert_eq!(
             decisions
                 .iter()
@@ -663,6 +788,7 @@ mod tests {
     fn explicit_s1_f01_engine_selection_registers_only_that_backend() {
         for (selection, expected) in [
             ("ooxml", EngineId::OoxmlPatch),
+            ("aspose-rust", EngineId::AsposeRust),
             ("openpyxl", EngineId::OpenpyxlWorker),
             ("umya", EngineId::UmyaSpreadsheet),
         ] {
