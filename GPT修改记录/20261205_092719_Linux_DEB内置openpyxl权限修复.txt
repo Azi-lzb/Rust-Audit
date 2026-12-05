@@ -1,0 +1,7 @@
+2026-12-05，执行者 Codex。Rust-Audit main 基于 89e9670，本次未提交，保留工作区原有改动。
+
+修复随包 Python 在普通用户下因 openpyxl 父目录权限为 0700 而无法执行的问题。packaging/openpyxl/stage-runtime.sh 在暂存验证结束后将该目录设为 0755。package-linux-deb.sh 规范安装路径目录权限，并在配置阶段按顺序纠正 dpkg 同版本覆盖安装可能保留的旧权限。安装脚本检查这些目录存在、归 root 所有并且没有符号链接。业务逻辑、VBA、配置格式和版本号维持原有口径。
+
+Debian 12 x86_64 无网络容器中分别全新安装及覆盖安装。旧包以 uid 65534 复现 Permission denied。新包两种安装方式都能以普通用户启动内置 Python 3.12.16，导入 openpyxl 3.1.5 并启动 worker。已安装的程序在两种场景下均通过显式选择 openpyxl 修改后端执行 S1-F01 合成审核，日志记录实际引擎为 openpyxl_worker，各完成 1 本工作簿和 1 条异常。回读验证公式、复制值、批注和范围外值，源工作簿与模板哈希未变。覆盖安装保留测试用户配置标记。自动路由前序引擎连续拒绝的场景不在本次样本内。复用上一版 Linux 二进制并校验其哈希与 glibc 2.28，未重新编译 Rust 或执行全量回归。
+
+交付 dist-linux/AuditTools_26.3.0.0_20261205-092719_amd64.deb，SHA-256 为 4c382d0cf068438844d1235f5dc0a5a2193d01797ead91e9f068d392e9f0c276。验收通过后删除被替换的 20261205-004848 旧 DEB。记录位于 D:\RustBuild\audit\verification\linux-openpyxl-permissions-20261205-092200。组件版本 AuditTools 26.3.0.0。回滚源码时只撤销两处打包脚本改动。

@@ -112,6 +112,8 @@ if command -v ldd >/dev/null 2>&1; then
 fi
 
 [[ ! -e "$destination" ]] || fail "destination appeared during staging: $destination"
+# mktemp creates a private directory; the installed worker must be accessible to non-root users.
+chmod 0755 -- "$temporary"
 mv -T -- "$temporary" "$destination"
 trap - EXIT
 python="$destination/runtime/bin/python3"

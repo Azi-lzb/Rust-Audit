@@ -1322,32 +1322,52 @@ function shortName(p){p=String(p==null?'':p).replace(/[\\/]+$/,'');const i=Math.
 function values(){let o={};fields.forEach(x=>o[x]=state[x]||'');return o}
 async function sync(){const o=values();delete o.output;await bridge.api.update(o)}
 
-/* ---- 浏览器原生目录/文件选择（Flask 外壳，无 tk 依赖） ----
+/* ---- 文件/目录选择 ----
    openBrowse({title, mode, start, select}) 打开目录浏览模态框；
    select 取 'dir'、'file' 或 'multi'；mode 为后端扩展名过滤（excel/data/config）。
    确定后经 onPick(paths) 回调，由调用方走 choose 系列接口或 update 提交。 */
 const BROWSE={path:'',parent:'',selection:new Set(),select:'dir',onPick:null};
-async function pickPathSmart(options){
+let pathPickerOpen=false;
+let nativePickerPending=false;
+async function pickPathSmart(options,prepare){
   /* 公共选择器入口：系统原生优先（Windows=IFileOpenDialog；Linux=XDG Portal），
      页面内目录浏览器固定兜底，逻辑集中于此，业务入口不得各自复制。 */
-  const mode=(state&&state.filePickerMode)||'自动';
-  if(mode!=='浏览器内置'){
-    try{
-      const result=await bridge.api.pick_paths({
-        title:options.title||'选择位置',
-        select:options.select||'file',
-        mode:options.mode||'',
-        start:options.start||''
-      });
-      if(result&&result.canceled)return {status:'canceled',paths:[]};
-      if(result&&result.paths&&result.paths.length)return {status:'picked',paths:result.paths};
-      showToast('系统原生选择器不可用，已改用页面内选择器'+((result&&result.message)?'：'+result.message:''));
-    }catch(e){
-      showToast('系统原生选择器不可用，已改用页面内选择器：'+((e&&e.message)?e.message:String(e)));
-    }
+  const alreadyOpen='请先完成或关闭当前选择窗口';
+  if(pathPickerOpen){
+    if(nativePickerPending)void bridge.api.focus_picker().catch(()=>{});
+    showToast(alreadyOpen);
+    return {status:'canceled',paths:[]};
   }
-  const paths=await pickPathViaBrowser(options);
-  return {status:paths.length?'picked':'canceled',paths};
+  pathPickerOpen=true;
+  try{
+    if(prepare)await prepare();
+    const mode=(state&&state.filePickerMode)||'自动';
+    if(mode!=='浏览器内置'){
+      nativePickerPending=true;
+      try{
+        const result=await bridge.api.pick_paths({
+          title:options.title||'选择位置',
+          select:options.select||'file',
+          mode:options.mode||'',
+          start:options.start||''
+        });
+        if(result&&result.busy)showToast(alreadyOpen);
+        if(result&&(result.busy||result.canceled))return {status:'canceled',paths:[]};
+        if(result&&result.paths&&result.paths.length)return {status:'picked',paths:result.paths};
+        showToast('系统原生选择器不可用，已改用页面内选择器'+((result&&result.message)?'：'+result.message:''));
+      }catch(e){
+        // 请求断开时，原生窗口可能仍然开着。等下一次点击由后台确认是否可用。
+        showToast('无法确认系统选择窗口的状态：'+((e&&e.message)?e.message:String(e)));
+        return {status:'canceled',paths:[]};
+      }finally{
+        nativePickerPending=false;
+      }
+    }
+    const paths=await pickPathViaBrowser(options);
+    return {status:paths.length?'picked':'canceled',paths};
+  }finally{
+    pathPickerOpen=false;
+  }
 }
 async function setFilePickerMode(value){
   try{ await bridge.api.update({filePickerMode:value}); }
@@ -1361,8 +1381,16 @@ function closeBrowse(){
   if(cb)cb([]);
 }
 async function browseNavigate(path){
-  if(!path)return;
-  const r=await bridge.api.browse_dir(path, BROWSE.mode||'');
+  const onPick=BROWSE.onPick;
+  if(!onPick)return;
+  let r;
+  try{r=await bridge.api.browse_dir(path, BROWSE.mode||'');}
+  catch(e){
+    if(BROWSE.onPick===onPick)
+      document.getElementById('browseHint').textContent='无法读取：'+((e&&e.message)?e.message:String(e));
+    return;
+  }
+  if(BROWSE.onPick!==onPick)return;
   BROWSE.path=r.path; BROWSE.parent=r.parent||'';
   BROWSE.dirs=r.dirs||[]; BROWSE.files=r.files||[];
   BROWSE.selection.clear();
@@ -1402,6 +1430,7 @@ function browsePickOne(el){
   el.classList.add('selected');
 }
 function confirmBrowse(){
+  if(!BROWSE.path)return;
   // 同一批多选只允许同一种后缀：目录列表可以混排展示，但提交的批次不许混。
   if(BROWSE.select==='multi'&&BROWSE.selection.size>1){
     const suffixes=[...new Set([...BROWSE.selection].map(p=>{const i=p.lastIndexOf('.');return i<0?'(无后缀)':p.slice(i).toLowerCase();}))];
@@ -1419,7 +1448,11 @@ async function openBrowse(options){
   BROWSE.select=options.select||'dir';
   BROWSE.mode=options.mode||'';
   BROWSE.onPick=options.onPick||null;
+  BROWSE.path='';BROWSE.parent='';BROWSE.selection.clear();
   BROWSE.dirs=[];BROWSE.files=[];
+  document.getElementById('browsePath').value=options.start||'';
+  document.getElementById('browseUp').disabled=true;
+  renderBrowseList();
   document.getElementById('browseTitle').textContent=options.title||'选择位置';
   document.getElementById('browseOkBtn').style.display='';
   document.getElementById('browseOkBtn').textContent=BROWSE.select==='dir'?'选择此文件夹':(BROWSE.select==='multi'?'确定':'打开');
@@ -1436,7 +1469,6 @@ function pickPathViaBrowser(options){
   });
 }
 async function pick(f,t){
-  await sync();
   const isFolder=t==='folder';
   // 自动=原生优先（Windows 原生对话框/Linux 门户），页面内目录浏览器兜底；
   // 两条路径的选择结果都先经 choose_folder/choose_file 后端校验再更新状态。
@@ -1447,7 +1479,7 @@ async function pick(f,t){
     select:isFolder?'dir':'file',
     mode,
     start:state[f]||'',
-  });
+  },sync);
   const v=picked.paths[0];
   if(!v)return;
   if(isFolder)await bridge.api.choose_folder(f,v);

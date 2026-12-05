@@ -104,6 +104,8 @@ cp -a "$PRODUCT_DIR"/. "$PKG_ROOT/opt/audittools/"
   echo "产品 libexec 目录不能是符号链接" >&2; exit 7;
 }
 mkdir -p "$PKG_ROOT/opt/audittools/libexec/audittools"
+chmod 0755 -- "$PKG_ROOT/opt/audittools" "$PKG_ROOT/opt/audittools/libexec" \
+  "$PKG_ROOT/opt/audittools/libexec/audittools"
 rm -rf -- "$PKG_ROOT/opt/audittools/libexec/audittools/openpyxl"
 mv "$WORK/openpyxl-check/usr/libexec/audittools/openpyxl" "$PKG_ROOT/opt/audittools/libexec/audittools/openpyxl"
 # The selected binary and edition resources win over stale product-directory contents.
@@ -169,9 +171,22 @@ done
 {
   printf '#!/bin/sh\nset -e\n'
   cat "$CONFIG_PRESERVATION"
-  printf 'case "${1:-}" in configure) audit_config_restore /opt/audittools/config-real /var/lib/audittools/config-real /opt/audittools/config-defaults ;; esac\n'
 } > "$PKG_ROOT/DEBIAN/postinst"
 cat >> "$PKG_ROOT/DEBIAN/postinst" <<'POSTINST'
+if [ "${1:-}" = configure ]; then
+    # dpkg can keep existing directory modes during upgrade. Repair the path
+    # from the top down, without following symlinks or opening it for writes.
+    for directory in /opt/audittools /opt/audittools/libexec /opt/audittools/libexec/audittools \
+        /opt/audittools/libexec/audittools/openpyxl; do
+        if [ -L "$directory" ] || [ ! -d "$directory" ] || [ "$(stat -c %u -- "$directory")" != 0 ]; then
+            printf 'Invalid AuditTools runtime directory: %s\n' "$directory" >&2
+            exit 1
+        fi
+        chmod 0755 -- "$directory"
+    done
+    audit_config_restore /opt/audittools/config-real /var/lib/audittools/config-real /opt/audittools/config-defaults
+fi
+
 # 刷新桌面数据库，让应用菜单立即出现图标（无 GUI 环境下失败不影响安装）。
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true

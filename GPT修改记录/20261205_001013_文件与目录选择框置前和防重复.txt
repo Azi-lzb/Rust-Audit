@@ -1,0 +1,9 @@
+2026-12-05 00:10，执行者 Codex。Rust-Audit main 基于 89e9670，本次未提交，保留工作区的既有变更。
+
+解决文件和目录选择框被浏览器遮挡，以及间隔点击打开多个原生选择框的问题。修改 Cargo.toml、audit-core/src/native_file_dialog.rs、audit-core/src/web_bridge.rs、audit-core/frontend/web/index.html 和 DEVELOPMENT_GOAL.md。
+
+Windows 用文件选择器线程内的窗口显示事件将原生对话框置前，关闭时释放事件监听。后台按应用实例限制同一时间只打开一个原生选择器，许可持续到原生请求结束。前端也覆盖从准备到确认或取消的整个选择过程。后台确认原生选择器不可用时，页面仍提供内置选择器；请求中断时提示状态未知，避免在仍有原生窗口时叠加选择框。Linux 保留原有 XDG 门户。
+
+增加后台重复请求直接结束、许可释放后可接受新选择的回归用例。选择器模块 Rust 格式检查、内联 JavaScript 语法检查、Cargo 清单解析及 Git diff 检查通过。web_bridge.rs 格式检查只报告基线已有的四处差异。Rust 编译、回归和桌面 GUI 验收待执行。
+
+组件版本为 AuditTools 26.3.0.0，无配置及 VBA 迁移，无删除文件。回滚时仅撤销本次选择框的相关改动及状态记录。

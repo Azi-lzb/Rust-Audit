@@ -886,6 +886,10 @@ fn dispatch_api(
     args: &[Value],
 ) -> std::result::Result<Value, ApiError> {
     match method {
+        "focus_picker" => {
+            crate::native_file_dialog::focus_active();
+            Ok(Value::Null)
+        }
         "get_state" => Ok(state.get_state()),
         "check_period_audit_config" => check_period_audit_config(state),
         "choose_period_compare" => choose_period_compare(state, args),
@@ -1026,9 +1030,10 @@ fn open_path_with_default_app(_path: &Path) -> std::io::Result<()> {
 }
 
 /// 系统原生文件/目录选择的公共入口（`pick_paths` API）。
-/// 不修改状态、不受 busy 限制；返回 {canceled, paths, backend, message}。
-/// 原生能力不可用/超时时 `message` 带可读诊断，`canceled=false, paths=[]`，
+/// 不受业务 busy 限制；返回 {canceled, busy, paths, backend, message}。
+/// 原生能力不可用时 `message` 带可读诊断，`canceled=false, paths=[]`，
 /// 由前端回退页面内选择器；用户取消时 `canceled=true`，前端不再回退。
+/// 如果已有选择器，返回 `busy=true`，不排队打开第二个窗口。
 /// 选中的路径不在此校验——仍由各业务的 choose_* 接口按既有规则校验。
 async fn pick_paths(state: &AppState, args: &[Value]) -> std::result::Result<Value, ApiError> {
     let options = args
@@ -1060,6 +1065,9 @@ async fn pick_paths(state: &AppState, args: &[Value]) -> std::result::Result<Val
         start,
     };
     let outcome = crate::native_file_dialog::pick(request).await;
+    if outcome.busy {
+        return Ok(crate::native_file_dialog::outcome_to_value(&outcome));
+    }
     // 克隆后合并：outcome 仍需整体借用序列化；起始路径提示与诊断可并存。
     let message = outcome.message.clone().or(start_notice);
     if let Some(text) = &message {
@@ -8099,7 +8107,7 @@ fn push_log_entry(state: &mut Value, message: String, level: &str, detail: bool)
     }
 }
 
-/// S1-F01 本次实际走过的技术路径（详细日志）。
+/// S1-F01 的编辑设置、实际重算引擎与条件格式来源（详细日志）。
 ///
 /// 把「哪个编辑后端、哪个重算引擎、条件格式从哪读、是否发生回退」拼成一行，
 /// 避免用户只能从"慢"推断"是不是没用上 betteroffice"。设置里的
@@ -8110,14 +8118,14 @@ fn s1_f1_technical_path(request: &S1F1PreflightRequest, output: &S1F1WorkflowOut
     // 1) 编辑后端：SOURCE 预检之后生成审核副本所用的引擎。
     let edit_engine = request.edit_engine.as_str();
     let edit_route = match edit_engine {
-        "auto" => "OOXML 直改 → openpyxl（可用时）→ Umya",
+        "auto" => "OOXML 直改 → Aspose Rust → openpyxl（可用时）→ Umya",
         "ooxml" => "OOXML 直改（后端不支持时拒绝，不回退）",
         "openpyxl" => "openpyxl worker",
         "aspose-rust" => "Aspose Rust",
         "umya" => "Umya",
         other => other,
     };
-    parts.push(format!("审核副本编辑={edit_route}"));
+    parts.push(format!("审核副本编辑设置={edit_route}"));
 
     // 2) 重算引擎：实际生效的那个，以及有没有从 betteroffice 回退。
     let engine = if output.recalculation_engines.is_empty() {

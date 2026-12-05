@@ -1,0 +1,9 @@
+2026-12-05 00:37，执行者 Codex。Rust-Audit main 基于 89e9670，本次未提交，保留此前工作区的既有改动。
+
+修改 audit-core/src/native_file_dialog.rs、audit-core/src/web_bridge.rs、audit-core/frontend/web/index.html 和 DEVELOPMENT_GOAL.md。点击同一页面正在等待的系统选择按钮时调用仅重新置前的接口。不同标签页请求同一后台实例时也将已有对话框重新置前，并报告选择器忙。Windows 记录窗口及线程，在按进程、线程和可见性检查后再置前。
+
+在 D:\RustBuild\audit 按 build-release.bat full 完成两次 Windows Release 编译，使用 main 的源码快照和四个选择框相关文件的覆盖，隔离其他未提交改动。首版检查到原生窗口，并确认间隔 38 秒及另一个标签页的点击均保留同一个窗口；第二版启动成功，页面双击显示“请先完成或关闭当前选择窗口”。用户确认可用。自动检查未独立完成第二版完整的置前和取消后重开流程。未运行 Cargo 测试或业务回归。
+
+新版已复制到 dist/AuditTools.exe，构建元数据的 SHA-256 与 EXE 一致，值为 F901AED4EF9686977800CED9CB4C0F63D54BAAFC92CA485AAC13CF5EC7642E1B。旧实例占用的 EXE 暂存为 dist/AuditTools.exe.previous-in-use，原进程继续运行。
+
+按用户要求清理 dist/AuditTools-windows-x64-full-20261204-225931.zip 与 dist-linux/AuditTools_26.3.0.0_20261204-234155_amd64.deb。未重新打包。组件版本 AuditTools 26.3.0.0，无配置及 VBA 迁移。回滚时只恢复本次选择框改动，标准 EXE 可在运行实例退出后用保留的旧文件恢复。

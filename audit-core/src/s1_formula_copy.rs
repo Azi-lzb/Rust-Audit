@@ -2439,6 +2439,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires bundled Python and openpyxl worker beside the test executable"]
+    fn s1_auto_falls_back_to_openpyxl_after_ooxml_and_aspose_reject() -> Result<()> {
+        use excel_editor::BackendAttemptOutcome::{RejectedBeforeWrite, Succeeded};
+        use excel_writer::Format;
+
+        let directory = temporary_directory();
+        let target = directory.join("target.xlsx");
+        let template = directory.join("template.xlsx");
+        let output = directory.join("audit-copy.xlsx");
+        write_target(&target);
+        add_comment(&target, "检查表", "C1", "Source", "outside note");
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.set_name("检查表")?;
+        sheet.write_formula_with_format(0, 0, "=1+2", &Format::new().set_bold())?;
+        workbook.define_name("校验区域", "='检查表'!$A$1:$B$2")?;
+        workbook.save(&template)?;
+        add_comment(&template, "检查表", "A1", "Template", "validation note");
+        let input_before = fs::read(&target)?;
+        let template_before = fs::read(&template)?;
+        let mut prepared =
+            build_s1_formula_copy_edit_plan(&target, &template, &output, None, None)?;
+        // Use a synthetic style-copy request to make both native backends refuse
+        // before writing. The ordinary S1 plan keeps its existing style mode.
+        let EditOperation::ImportRange { style_mode, .. } = &mut prepared.edit_plan.operations[0]
+        else {
+            panic!("expected validation range import");
+        };
+        *style_mode = RangeStyleMode::Full;
+
+        let (available, detail) = crate::app_settings::openpyxl_selection_status();
+        assert!(available, "{detail}");
+        let (modifier, _) = crate::excel_route::production_modifier("S1-F01")?;
+        let report = prepared.execute_with_modifier(&modifier)?;
+        assert_eq!(report.engine, EngineId::OpenpyxlWorker);
+        assert_eq!(
+            report
+                .attempts
+                .iter()
+                .map(|attempt| (attempt.engine, attempt.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (EngineId::OoxmlPatch, RejectedBeforeWrite),
+                (EngineId::AsposeRust, RejectedBeforeWrite),
+                (EngineId::OpenpyxlWorker, Succeeded),
+            ],
+            "{:?}",
+            report.attempts
+        );
+        assert!(report.attempts[0].message.contains("样式复制"));
+        assert!(report.attempts[1].message.contains("style_mode"));
+        assert_eq!(report.output, output);
+        validate_s1_formula_copy_candidate(&prepared, &output)?;
+        assert_eq!(fs::read(target)?, input_before);
+        assert_eq!(fs::read(template)?, template_before);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn aspose_rust_imports_s1_formula_and_comments_through_audit_validator() -> Result<()> {
         use std::io::Read;
         use umya_spreadsheet::{CellFormula, CellFormulaValues};

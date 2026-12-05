@@ -1,0 +1,7 @@
+2026-12-05，执行者 Codex。Rust-Audit main 基于 89e9670。此次只纳入选择框修复、DEB 运行时权限修复和 S1-F01 自动修改回退验证。
+
+audit-core/src/web_bridge.rs 的详细日志显示 OOXML、Aspose Rust、可用的 openpyxl 和 Umya 的编辑候选顺序。audit-core/src/s1_formula_copy.rs 增加使用真实生产路由的回归。以带公式、样式及批注的合成模板生成编辑计划，显式要求完整样式复制，核对 OOXML 和 Aspose Rust 均在写前拒绝、openpyxl 校验后发布、两份输入字节一致。未改动默认业务编辑计划。
+
+Windows 使用 cargo test --release --offline --locked -p audit-core --lib --no-run 编译测试范围。在测试程序旁暂存现有 Windows ZIP 随包的 openpyxl 运行时和 worker，运行自动回退和原生选择器重复请求两个定向用例，均通过。证据位于 D:\RustBuild\audit\verification\openpyxl-auto-fallback-20261205-105034。当前 DEB 权限修复另有 Debian 12 普通用户全新安装、覆盖安装和显式 openpyxl 批次验收记录。
+
+组件版本 AuditTools 26.3.0.0。无配置或 VBA 迁移，无删除文件。未跑全量回归或重新打包。回滚日志和回归时撤销该两处 Rust 改动及相应状态记录。

@@ -13,20 +13,18 @@
 //!   内选择器；
 //! - `canceled = false, paths 非空`：选择成功，调用方仍须走既有
 //!   `choose_file`/`choose_folder`/`choose_central` 等后端校验；
-//! - `canceled = false, paths 为空`：原生能力不可用/初始化失败/超时，
+//! - `canceled = false, paths 为空`：原生能力不可用/初始化失败，
 //!   `message` 携带可读诊断，调用方回退页面内选择器。
+//! - `busy = true`：已有原生选择器，调用方提示用户处理当前窗口。
 //!
-//! 已知限制（如实记录）：rfd 的 Windows 后端把“对话框初始化失败”与“用户
-//! 取消”都报告为 `None`，本模块按取消处理；Windows 上 COM 对话框基本总是
-//! 可用，失败极罕见，最坏表现是多弹一次页面内选择器，不产生数据影响。
+//! rfd 的 Windows 后端把 COM 初始化失败与用户取消都报告为 `None`，
+//! 本模块按取消处理。
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tokio::sync::Semaphore;
 
-/// 原生选择器整体安全超时。对话框由用户逐步操作，正常使用远低于该值；
-/// 超时按“不可用”返回诊断并回退，Windows 上已弹出的对话框线程会保留到
-/// 用户关闭为止（无法安全终止阻塞中的 COM 调用）。
-const PICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+static NATIVE_PICKER: Semaphore = Semaphore::const_new(1);
 
 /// 一次原生选择的请求参数。`extensions` 复用页面内选择器的
 /// `browse_extensions` 模式映射（带点小写，如 `.xlsx`；空表示不过滤）。
@@ -48,6 +46,7 @@ pub enum PickKind {
 #[derive(Debug)]
 pub struct PickOutcome {
     pub canceled: bool,
+    pub busy: bool,
     pub paths: Vec<PathBuf>,
     pub backend: &'static str,
     pub message: Option<String>,
@@ -57,6 +56,7 @@ impl PickOutcome {
     fn picked(backend: &'static str, paths: Vec<PathBuf>) -> Self {
         Self {
             canceled: false,
+            busy: false,
             paths,
             backend,
             message: None,
@@ -65,6 +65,7 @@ impl PickOutcome {
     fn canceled(backend: &'static str) -> Self {
         Self {
             canceled: true,
+            busy: false,
             paths: Vec::new(),
             backend,
             message: None,
@@ -73,6 +74,7 @@ impl PickOutcome {
     fn unavailable(backend: &'static str, message: String) -> Self {
         Self {
             canceled: false,
+            busy: false,
             paths: Vec::new(),
             backend,
             message: Some(message),
@@ -113,22 +115,40 @@ fn extension_mime_type(extension: &str) -> Option<&'static str> {
     })
 }
 
-/// 按当前平台调用原生选择器；统一超时与结果契约。
+/// 同一程序实例只允许一个原生选择器。窗口实际结束后才释放许可，
+/// 因此刷新网页、断开请求或等待时间较长都不会再弹出第二个窗口。
 pub async fn pick(request: PickRequest) -> PickOutcome {
-    let future = platform_pick(request);
-    match tokio::time::timeout(PICK_TIMEOUT, future).await {
+    let Ok(permit) = NATIVE_PICKER.try_acquire() else {
+        focus_active();
+        return PickOutcome {
+            busy: true,
+            ..PickOutcome::canceled("native")
+        };
+    };
+    match tokio::spawn(async move {
+        let _permit = permit;
+        platform_pick(request).await
+    })
+    .await
+    {
         Ok(outcome) => outcome,
-        Err(_) => PickOutcome::unavailable(
-            "native",
-            "打开系统文件选择器超时；已交回页面内选择器。".to_owned(),
-        ),
+        Err(error) => {
+            PickOutcome::unavailable("native", format!("原生选择器任务执行失败：{error}"))
+        }
     }
+}
+
+/// Bring the open native picker forward, without ever opening a new one.
+pub fn focus_active() {
+    #[cfg(windows)]
+    windows_foreground::focus_active();
 }
 
 /// 将结果序列化为 `pick_paths` API 的 JSON 载荷。
 pub fn outcome_to_value(outcome: &PickOutcome) -> Value {
     json!({
         "canceled": outcome.canceled,
+        "busy": outcome.busy,
         "paths": outcome.paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
         "backend": outcome.backend,
         "message": outcome.message,
@@ -183,6 +203,9 @@ fn blocking_pick(request: PickRequest, label: String) -> PickOutcome {
     if let Some(start) = &request.start {
         dialog = dialog.set_directory(start);
     }
+    let Some(_foreground_hook) = windows_foreground::DialogShowHook::install() else {
+        return PickOutcome::unavailable(backend, "无法启用系统选择器的置前支持。".to_owned());
+    };
     let selection = match request.kind {
         PickKind::Directory => dialog.pick_folder().map(|path| vec![path]),
         PickKind::File => dialog.pick_file().map(|path| vec![path]),
@@ -191,6 +214,131 @@ fn blocking_pick(request: PickRequest, label: String) -> PickOutcome {
     match selection {
         Some(paths) if !paths.is_empty() => PickOutcome::picked(backend, paths),
         _ => PickOutcome::canceled(backend),
+    }
+}
+
+#[cfg(windows)]
+mod windows_foreground {
+    use std::ptr::null_mut;
+    use std::sync::Mutex;
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        UI::{
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+            WindowsAndMessaging::{
+                GetAncestor, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+                SetForegroundWindow, SetWindowPos, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT,
+                HWND_TOPMOST, OBJID_WINDOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, WINEVENT_OUTOFCONTEXT,
+            },
+        },
+    };
+
+    // HWND is only used through Win32 and is checked again before use from an API thread.
+    static SHOWN_DIALOG: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+    pub(super) struct DialogShowHook(HWINEVENTHOOK);
+
+    impl DialogShowHook {
+        pub(super) fn install() -> Option<Self> {
+            // SAFETY: The callback is static and only receives events from this rfd thread.
+            // The synchronous COM dialog pumps messages on the same thread.
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    null_mut(),
+                    Some(on_window_show),
+                    GetCurrentProcessId(),
+                    GetCurrentThreadId(),
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if hook.is_null() {
+                return None;
+            }
+            Some(Self(hook))
+        }
+    }
+
+    impl Drop for DialogShowHook {
+        fn drop(&mut self) {
+            *SHOWN_DIALOG
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+            // SAFETY: The non-null hook is released on the thread that installed it.
+            unsafe { UnhookWinEvent(self.0) };
+        }
+    }
+
+    unsafe extern "system" fn on_window_show(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        window: HWND,
+        object: i32,
+        child: i32,
+        thread: u32,
+        _time: u32,
+    ) {
+        if window.is_null() || object != OBJID_WINDOW || child != CHILDID_SELF as i32 {
+            return;
+        }
+        // SAFETY: The window is supplied by Windows. GetClassNameW may write at
+        // most the supplied number of UTF-16 elements into the local buffer.
+        unsafe {
+            let mut class_name = [0u16; 32];
+            let length = GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32);
+            if length != 6
+                || !class_name[..6].iter().copied().eq("#32770".encode_utf16())
+                || GetAncestor(window, GA_ROOT) != window
+            {
+                return;
+            }
+        }
+        *SHOWN_DIALOG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((window as usize, thread));
+        raise(window, 0);
+    }
+
+    pub(super) fn focus_active() {
+        let shown = *SHOWN_DIALOG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some((handle, thread)) = shown else {
+            return;
+        };
+        let window = handle as HWND;
+        let mut process = 0;
+        // SAFETY: Win32 validates HWND, and the output pointer is to local storage.
+        unsafe {
+            if GetWindowThreadProcessId(window, &mut process) != thread
+                || process != GetCurrentProcessId()
+                || IsWindowVisible(window) == 0
+            {
+                return;
+            }
+        }
+        raise(window, SWP_ASYNCWINDOWPOS);
+    }
+
+    fn raise(window: HWND, flags: u32) {
+        // SAFETY: The handle came from a checked Win32 window event. Win32
+        // rejects an invalid handle if the dialog closes before this call.
+        unsafe {
+            // Topmost visibility does not depend on the OS granting keyboard focus.
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            SetForegroundWindow(window);
+        }
     }
 }
 
@@ -359,7 +507,25 @@ async fn platform_pick(request: PickRequest) -> PickOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{extension_mime_type, PickRequest};
+    use super::{
+        extension_mime_type, outcome_to_value, pick, PickKind, PickRequest, NATIVE_PICKER,
+    };
+
+    #[tokio::test]
+    async fn concurrent_native_request_is_not_queued() {
+        let active = NATIVE_PICKER.try_acquire().unwrap();
+        let outcome = pick(PickRequest {
+            title: "选择目录".to_owned(),
+            kind: PickKind::Directory,
+            extensions: &[],
+            start: None,
+        })
+        .await;
+        assert!(outcome.canceled && outcome.paths.is_empty());
+        assert_eq!(outcome_to_value(&outcome)["busy"], true);
+        drop(active);
+        assert!(NATIVE_PICKER.try_acquire().is_ok());
+    }
 
     /// 过滤器标签必须如实列出全部支持的扩展名（它会显示在系统对话框里）。
     #[test]
